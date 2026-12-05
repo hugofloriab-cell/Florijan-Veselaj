@@ -382,3 +382,28 @@ enum HACCPSchemaV9: VersionedSchema {
         HACCPSchemaV8.models + [TechnicalIncident.self]
     }
 }
+
+// MARK: - Version 10
+
+/// Ajoute les sondes de température sans fil.
+///
+/// Deux modèles nouveaux. `TemperatureProbe` décrit une sonde associée à une
+/// enceinte ; `ProbeSample` garde ses mesures brutes.
+///
+/// La séparation entre `ProbeSample` et `TemperatureReading` est volontaire :
+/// une sonde produit près de trois cents valeurs par jour et par enceinte,
+/// qui noieraient le registre réglementaire. Les mesures brutes nourrissent
+/// la courbe et se purgent au bout de quatre-vingt-dix jours ; seules les
+/// synthèses du matin et du soir, et les sorties de plage, deviennent des
+/// `TemperatureReading` — c'est-à-dire des pièces du registre, qui elles ne
+/// se purgent jamais.
+enum HACCPSchemaV10: VersionedSchema {
+
+    static var versionIdentifier: Schema.Version {
+        Schema.Version(10, 0, 0)
+    }
+
+    static var models: [any PersistentModel.Type] {
+        HACCPSchemaV9.models + [TemperatureProbe.self, ProbeSample.self]
+    }
+}

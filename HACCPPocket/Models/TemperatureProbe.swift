@@ -1,0 +1,128 @@
+//
+//  TemperatureProbe.swift
+//  HACCPPocket
+//
+//  Une sonde sans fil associée à une enceinte.
+//
+//  ─────────────────────────────────────────────────────────────────────────
+//  POURQUOI DEUX MODÈLES ET PAS UN
+//  ─────────────────────────────────────────────────────────────────────────
+//
+//  Une sonde qui mesure toutes les cinq minutes produit 288 valeurs par jour.
+//  Dix enceintes, et c'est près de 3 000 lignes quotidiennes. Les verser
+//  telles quelles dans le registre de températures le rendrait illisible —
+//  or un registre illisible ne protège personne lors d'un contrôle.
+//
+//  D'où la séparation :
+//
+//    · `ProbeSample` garde la mesure brute. C'est la matière de la courbe,
+//      purgeable au bout de quatre-vingt-dix jours.
+//
+//    · `TemperatureReading` reste le registre réglementaire. Il ne reçoit
+//      que ce qui a un sens pour un inspecteur : la synthèse du matin, celle
+//      du soir, et chaque sortie de plage avec son action corrective.
+//
+//  La sonde nourrit le registre, elle ne le remplace pas. Et c'est toujours
+//  un opérateur nommé qui valide — le règlement 852/2004 veut un responsable
+//  identifié, pas un capteur.
+//
+
+import Foundation
+import SwiftData
+
+@Model
+final class TemperatureProbe {
+
+    /// Numéro de série gravé dans le micrologiciel. C'est lui qui identifie
+    /// la sonde, et non l'UUID Bluetooth : iOS attribue à chaque appareil un
+    /// UUID qui lui est propre et qui change à la réinstallation de l'app.
+    var serial: String = ""
+
+    /// Nom diffusé, par exemple « HACCP-C456 ».
+    var advertisedName: String = ""
+
+    /// Nom donné par le cuisinier : « Chambre froide viande ».
+    var label: String = ""
+
+    /// Dernier identifiant CoreBluetooth connu, pour reconnecter sans
+    /// rescanner. Simple raccourci : il peut devenir caduc.
+    var peripheralUUID: String = ""
+
+    var pairedAt: Date = Date.now
+    var lastSeenAt: Date?
+
+    /// Dernière valeur reçue, en degrés.
+    var lastValue: Double = 0
+
+    /// Dernier numéro de séquence intégré. Tout ce qui arrive en dessous a
+    /// déjà été enregistré : c'est le garde-fou contre les doublons, puisque
+    /// la sonde rediffuse la même mesure pendant trois secondes.
+    var lastSequence: Int = 0
+
+    var batteryPercent: Int = -1       // -1 : inconnue
+
+    /// Minutes entre deux mesures, tel que réglé dans la sonde.
+    var intervalMinutes: Int = 5
+
+    /// Correction d'étalonnage en degrés, relevée contre un thermomètre de
+    /// référence. La vérification périodique des sondes est une obligation,
+    /// et c'est ici qu'elle se matérialise.
+    var calibrationOffset: Double = 0
+
+    /// Date de la dernière vérification contre un thermomètre étalonné.
+    var verifiedAt: Date?
+
+    var isWiFiConfigured: Bool = false
+
+    var equipment: Equipment?
+
+    @Relationship(deleteRule: .cascade, inverse: \ProbeSample.probe)
+    var samples: [ProbeSample] = []
+
+    init(serial: String, advertisedName: String, equipment: Equipment?) {
+        self.serial = serial
+        self.advertisedName = advertisedName
+        self.label = equipment?.name ?? advertisedName
+        self.equipment = equipment
+    }
+}
+
+// MARK: - Logique métier
+
+extension TemperatureProbe {
+
+    /// Une sonde muette depuis plus de trois fois sa période est en défaut.
+    ///
+    /// Trois fois et non une : une diffusion manquée arrive — porte fermée,
+    /// téléphone dans une autre pièce. Trois d'affilée, non.
+    var isSilent: Bool {
+        guard let lastSeenAt else { return true }
+        let tolerance = TimeInterval(intervalMinutes * 60 * 3)
+        return Date.now.timeIntervalSince(lastSeenAt) > tolerance
+    }
+
+    var isBatteryLow: Bool { batteryPercent >= 0 && batteryPercent < 15 }
+
+    /// La vérification annuelle contre un thermomètre étalonné.
+    var needsVerification: Bool {
+        guard let verifiedAt else { return true }
+        return Date.now.timeIntervalSince(verifiedAt) > 365 * 24 * 3600
+    }
+
+    /// Ce qu'il faut dire à l'utilisateur, ou `nil` si tout va bien.
+    var warning: String? {
+        if isSilent {
+            return "Plus de signal depuis \(lastSeenAt.map(Self.elapsed) ?? "l'installation")."
+        }
+        if isBatteryLow { return "Batterie à \(batteryPercent) %." }
+        if needsVerification { return "À vérifier contre un thermomètre étalonné." }
+        return nil
+    }
+
+    private static func elapsed(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "fr_FR")
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: .now)
+    }
+}
