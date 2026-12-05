@@ -308,7 +308,9 @@ struct ProbePairingView: View {
     }
 
     private var destinationSection: some View {
-        Section("Enceinte") {
+        // Un en-tête en `Text` et non `Section("Enceinte")` : la forme avec
+        // titre en chaîne n'accepte pas de pied de section.
+        Section {
             Picker("Enceinte surveillée", selection: $chosenEquipment) {
                 Text("Choisir…").tag(Equipment?.none)
                 ForEach(equipment) { item in
@@ -338,6 +340,8 @@ struct ProbePairingView: View {
                 }
             }
 
+        } header: {
+            Text("Enceinte")
         } footer: {
             if let chosenEquipment, chosenEquipment.type.supportsThresholdAlerts {
                 Text("La plage vient de l'enceinte : modifiez-la dans sa fiche et la sonde "
