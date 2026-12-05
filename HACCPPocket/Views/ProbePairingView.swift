@@ -71,7 +71,19 @@ struct ProbePanel: View {
 
     let bluetooth: ProbeBluetooth
 
+    private var alerting: [TemperatureProbe] {
+        probes.filter(\.hasUnacknowledgedAlert)
+    }
+
     var body: some View {
+        if !alerting.isEmpty {
+            Section {
+                ForEach(alerting) { probe in
+                    ProbeAlertBanner(probe: probe)
+                }
+            }
+        }
+
         Section {
             ForEach(probes) { probe in
                 NavigationLink {
@@ -109,6 +121,51 @@ struct ProbePanel: View {
 
     private func delete(_ offsets: IndexSet) {
         for index in offsets { modelContext.delete(probes[index]) }
+    }
+}
+
+/// Une alerte confirmée, et le bouton qui l'endosse.
+///
+/// Elle ne disparaît pas toute seule, même si la température est revenue :
+/// quelqu'un doit l'avoir vue. Un écart qui s'efface sans que personne ne
+/// l'ait lu ne vaut pas mieux que pas de surveillance du tout.
+private struct ProbeAlertBanner: View {
+
+    @Environment(\.modelContext) private var modelContext
+    let probe: TemperatureProbe
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(probe.label) hors plage")
+                        .font(.subheadline.weight(.semibold))
+                    if let started = probe.excursionStartedAt {
+                        Text("\(AppFormatters.temperature(probe.excursionWorstValue)) "
+                             + "depuis \(started.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            if let equipment = probe.equipment {
+                Text("Plage attendue : \(equipment.formattedRange)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("J'ai vu") {
+                ProbeAlerting(context: modelContext).acknowledge(probe)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -264,6 +321,32 @@ struct ProbePairingView: View {
                     Text("\(minutes) min").tag(minutes)
                 }
             }
+
+            if let chosenEquipment {
+                LabeledContent("Plage surveillée") {
+                    Text(chosenEquipment.type.supportsThresholdAlerts
+                         ? chosenEquipment.formattedRange
+                         : "Pas de surveillance")
+                        .foregroundStyle(.secondary)
+                }
+
+                if chosenEquipment.type.supportsThresholdAlerts {
+                    LabeledContent("Alerte après") {
+                        Text("\(chosenEquipment.type.alertDelayMinutes) min d'écart continu")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+        } footer: {
+            if let chosenEquipment, chosenEquipment.type.supportsThresholdAlerts {
+                Text("La plage vient de l'enceinte : modifiez-la dans sa fiche et la sonde "
+                     + "suivra. L'alerte n'arrive qu'après un écart continu, pour ne pas "
+                     + "sonner à chaque dégivrage ou chaque porte ouverte.")
+            } else if chosenEquipment != nil {
+                Text("Une cellule de refroidissement est hors plage pendant tout son cycle : "
+                     + "la surveillance par seuils y est désactivée.")
+            }
         }
     }
 
@@ -299,12 +382,17 @@ struct ProbePairingView: View {
         record.isWiFiConfigured = !ssid.isEmpty
         modelContext.insert(record)
 
+        // Les seuils suivent l'enceinte, pas la sonde. La même sonde posée
+        // dans une banque à +4 ou dans un congélateur à −20 prend les
+        // limites de son poste, sans réglage à faire.
         bluetooth.pair(probe, settings: ProbeSettings(
             ssid: ssid,
             password: password,
             serverURL: "",
             intervalMinutes: intervalMinutes,
-            calibrationOffset: 0
+            calibrationOffset: 0,
+            range: destination.type.supportsThresholdAlerts ? destination.acceptedRange : nil,
+            alertDelayMinutes: destination.type.alertDelayMinutes
         ))
     }
 }
@@ -334,6 +422,18 @@ struct ProbeDetailView: View {
                 }
                 LabeledContent("Enceinte") {
                     Text(probe.equipment?.name ?? "—").foregroundStyle(.secondary)
+                }
+                LabeledContent("Plage surveillée") {
+                    Text(probe.monitoredRange == nil
+                         ? "Pas de surveillance"
+                         : (probe.equipment?.formattedRange ?? "—"))
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Alerte après") {
+                    Text(probe.monitoredRange == nil
+                         ? "—"
+                         : "\(probe.alertDelayMinutes) min d'écart continu")
+                        .foregroundStyle(.secondary)
                 }
                 LabeledContent("Batterie") {
                     Text(probe.batteryPercent < 0 ? "—" : "\(probe.batteryPercent) %")

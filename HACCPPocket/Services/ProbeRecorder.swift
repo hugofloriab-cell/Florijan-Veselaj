@@ -72,7 +72,27 @@ struct ProbeRecorder {
 
         if reading.quality != .failure {
             promoteIfOutOfRange(sample, probe: probe)
+            if !reading.isBackfilled {
+                ProbeAlerting(context: context).evaluate(sample, probe: probe)
+            }
         }
+    }
+
+    /// Range un historique récupéré d'un coup, puis le relit.
+    ///
+    /// L'écart ne se juge pas mesure par mesure mais sur une suite : une
+    /// sonde sans Wi-Fi peut rendre une nuit entière le matin venu, et
+    /// l'épisode de trois heures du vendredi soir doit ressortir même si
+    /// l'app ne l'a pas vu arriver.
+    func recordHistory(_ readings: [ProbeReadingData]) {
+        guard let serial = readings.first?.serial,
+              let probe = probe(serial: serial)
+        else { return }
+
+        for reading in readings.sorted(by: { $0.measuredAt < $1.measuredAt }) {
+            record(reading)
+        }
+        ProbeAlerting(context: context).reviewBackfill(probe: probe)
     }
 
     // MARK: - Du brut vers le registre

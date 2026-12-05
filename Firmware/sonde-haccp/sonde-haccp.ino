@@ -87,6 +87,8 @@ static const uint32_t NUMERO_SERIE      = 0xC456;
 static const uint16_t PERIODE_DEFAUT_MIN = 5;       // entre deux mesures
 static const uint16_t PERIODE_WIFI_MIN   = 60;      // entre deux envois Wi-Fi
 static const uint16_t FENETRE_BLE_MS     = 3000;    // diffusion par réveil
+static const uint16_t FENETRE_ALERTE_MS  = 10000;   // diffusion quand ça va mal
+static const uint16_t PERIODE_ALERTE_MIN = 1;       // mesure quand ça va mal
 static const uint16_t FENETRE_APPAIRAGE_S = 120;    // après appui sur le bouton
 
 static const uint16_t CAPACITE_TAMPON    = 288;     // 24 h à 5 min
@@ -140,6 +142,7 @@ RTC_DATA_ATTR uint32_t       dernierEnvoiWifi  = 0;
 RTC_DATA_ATTR uint16_t       nbEnregistrements = 0;
 RTC_DATA_ATTR uint16_t       tete              = 0;   // prochaine écriture
 RTC_DATA_ATTR int16_t        dernierValide     = 0;
+RTC_DATA_ATTR uint16_t       cyclesHorsPlage   = 0;   // depuis le début de l'écart
 RTC_DATA_ATTR bool           aDejaMesure       = false;
 RTC_DATA_ATTR Enregistrement tampon[CAPACITE_TAMPON];
 
@@ -153,6 +156,44 @@ Preferences        reglages;
 
 static uint16_t periodeMinutes = PERIODE_DEFAUT_MIN;
 static int16_t  decalage       = 0;        // correction d'étalonnage, ×100
+
+/*  Les seuils de l'enceinte, en centièmes de degré.
+ *
+ *  Ils sont posés par l'app à l'appairage, d'après le type d'enceinte :
+ *  0 à +4 °C pour une banque réfrigérée, −24 à −18 pour un congélateur. La
+ *  même sonde sert aux deux — c'est l'enceinte qui porte les limites, pas
+ *  le capteur, et une sonde déplacée hérite des limites de son nouveau poste.
+ *
+ *  Pourquoi les mettre AUSSI dans la sonde, alors que l'app sait les juger ?
+ *  Pour deux raisons que la radio impose :
+ *
+ *    · la sonde peut allonger sa diffusion et resserrer sa période quand ça
+ *      va mal, pour que le téléphone l'entende plus tôt. Elle ne peut le
+ *      décider que si elle connaît ses propres seuils ;
+ *    · le drapeau « hors plage » voyage dans la trame d'annonce : l'app
+ *      affiche l'alerte à la première trame reçue, sans rien calculer.
+ *
+ *  MAIS_SEUIL_ABSENT désactive la surveillance : une cellule de
+ *  refroidissement est hors plage pendant tout son cycle, par construction.
+ */
+static const int16_t SEUIL_ABSENT = 32767;
+static int16_t  seuilMin       = SEUIL_ABSENT;
+static int16_t  seuilMax       = SEUIL_ABSENT;
+
+/*  Minutes d'écart continu avant de confirmer l'alerte.
+ *
+ *  C'EST LE RÉGLAGE LE PLUS IMPORTANT DU FICHIER.
+ *
+ *  Une chambre froide sort de sa plage plusieurs fois par jour : dégivrage,
+ *  livraison, service. Alerter dès la première mesure, c'est six fausses
+ *  alertes quotidiennes — et un cuisinier qui coupe les notifications dans
+ *  la semaine. La fonction est alors morte, et pire que morte : elle ne
+ *  préviendra pas le jour où le compresseur lâchera vraiment.
+ *
+ *  Un dégivrage de congélateur dure vingt à trente minutes. Quarante-cinq
+ *  minutes d'écart continu, ce n'est plus un dégivrage.
+ */
+static uint16_t minutesAvantAlerte = 30;
 static String   ssid, motDePasse, urlServeur;
 
 static bool appairageEnCours = false;
@@ -253,6 +294,39 @@ static uint8_t niveauBatterie() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+//  SURVEILLANCE DES SEUILS
+// ═════════════════════════════════════════════════════════════════════════
+
+static bool surveillanceActive() {
+    return seuilMin != SEUIL_ABSENT && seuilMax != SEUIL_ABSENT;
+}
+
+static bool horsPlage(int16_t centiemes) {
+    if (!surveillanceActive()) return false;
+    return centiemes < seuilMin || centiemes > seuilMax;
+}
+
+/// Vrai quand l'écart dure depuis assez longtemps pour ne plus être un
+/// dégivrage ni une porte ouverte.
+static bool alerteConfirmee() {
+    if (!surveillanceActive() || cyclesHorsPlage == 0) return false;
+    uint32_t minutes = (uint32_t)cyclesHorsPlage * periodeMinutes;
+    return minutes >= minutesAvantAlerte;
+}
+
+/*  Quand ça va mal, la sonde se presse.
+ *
+ *  Elle mesure toutes les minutes au lieu de cinq et diffuse dix secondes au
+ *  lieu de trois : le téléphone qui passe dans le couloir a bien plus de
+ *  chances de l'entendre, et l'alerte arrive avec des minutes d'avance au
+ *  lieu de dizaines. Le surcoût en énergie n'existe que pendant l'incident,
+ *  c'est-à-dire quelques heures par an.
+ */
+static uint16_t periodeCourante() {
+    return horsPlage(dernierValide) ? PERIODE_ALERTE_MIN : periodeMinutes;
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 //  TAMPON
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -297,9 +371,12 @@ static void diffuser(int16_t centiemes, EtatMesure etat, bool enAppairage) {
     BLEDevice::init(NOM_SONDE);
 
     uint8_t drapeaux = 0;
-    if (enAppairage)          drapeaux |= 0x01;
-    if (ssid.length() > 0)    drapeaux |= 0x02;
-    if (nbEnregistrements)    drapeaux |= 0x04;
+    if (enAppairage)            drapeaux |= 0x01;
+    if (ssid.length() > 0)      drapeaux |= 0x02;
+    if (nbEnregistrements)      drapeaux |= 0x04;
+    if (horsPlage(centiemes))   drapeaux |= 0x08;   // écart en cours
+    if (alerteConfirmee())      drapeaux |= 0x10;   // écart qui dure
+    if (surveillanceActive())   drapeaux |= 0x20;   // seuils posés
 
     uint8_t p[12];
     p[0]  = 1;
@@ -382,6 +459,18 @@ class EcouteReglages : public BLECharacteristicCallbacks {
                 case 5: urlServeur = String((const char*)(o + i), lg);
                         reglages.putString("url", urlServeur); break;
                 case 6: nbEnregistrements = 0; tete = 0; break;
+                case 7: if (lg >= 2) {
+                            seuilMin = (int16_t)((o[i] << 8) | o[i + 1]);
+                            reglages.putShort("smin", seuilMin);
+                        } break;
+                case 8: if (lg >= 2) {
+                            seuilMax = (int16_t)((o[i] << 8) | o[i + 1]);
+                            reglages.putShort("smax", seuilMax);
+                        } break;
+                case 9: if (lg >= 2) {
+                            minutesAvantAlerte = (o[i] << 8) | o[i + 1];
+                            reglages.putUShort("grace", minutesAvantAlerte);
+                        } break;
             }
             i += lg;
         }
@@ -450,7 +539,7 @@ static void ouvrirAppairage() {
         UUID_CARAC_ETAT, BLECharacteristic::PROPERTY_READ);
 
     // Identité et réglages courants, pour que l'app affiche l'existant.
-    uint8_t etat[12];
+    uint8_t etat[18];
     etat[0] = 1;
     etat[1] = (NUMERO_SERIE >> 24) & 0xFF;  etat[2] = (NUMERO_SERIE >> 16) & 0xFF;
     etat[3] = (NUMERO_SERIE >>  8) & 0xFF;  etat[4] =  NUMERO_SERIE        & 0xFF;
@@ -459,6 +548,10 @@ static void ouvrirAppairage() {
     etat[9] = niveauBatterie();
     etat[10] = (nbEnregistrements >> 8) & 0xFF;
     etat[11] =  nbEnregistrements       & 0xFF;
+    etat[12] = (seuilMin >> 8) & 0xFF;      etat[13] = seuilMin & 0xFF;
+    etat[14] = (seuilMax >> 8) & 0xFF;      etat[15] = seuilMax & 0xFF;
+    etat[16] = (minutesAvantAlerte >> 8) & 0xFF;
+    etat[17] =  minutesAvantAlerte       & 0xFF;
     cEtat->setValue(etat, sizeof(etat));
 
     service->start();
@@ -556,6 +649,9 @@ void setup() {
     urlServeur     = reglages.getString("url", "");
     periodeMinutes = reglages.getUShort("periode", PERIODE_DEFAUT_MIN);
     decalage       = reglages.getShort("decalage", 0);
+    seuilMin       = reglages.getShort("smin", SEUIL_ABSENT);
+    seuilMax       = reglages.getShort("smax", SEUIL_ABSENT);
+    minutesAvantAlerte = reglages.getUShort("grace", 30);
     reglages.end();
 
     bool parBouton = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
@@ -563,6 +659,11 @@ void setup() {
     int16_t centiemes = dernierValide;
     EtatMesure etat = mesurer(centiemes);
     if (etat != MESURE_PANNE) {
+        // Le compteur d'écart : il monte tant qu'on est dehors, il retombe
+        // d'un coup dès qu'on rentre. Un aller-retour ne confirme rien.
+        if (horsPlage(centiemes)) cyclesHorsPlage++;
+        else                      cyclesHorsPlage = 0;
+
         enregistrer(centiemes, etat);
     } else {
         // Une panne s'inscrit aussi : un trou inexpliqué dans un registre
@@ -577,10 +678,10 @@ void setup() {
             if (envoyerParWifi()) dernierEnvoiWifi = horloge;
         }
         diffuser(centiemes, etat, false);
-        delay(FENETRE_BLE_MS);
+        delay(alerteConfirmee() ? FENETRE_ALERTE_MS : FENETRE_BLE_MS);
     }
 
-    dormir(periodeMinutes * 60UL);
+    dormir(periodeCourante() * 60UL);
 }
 
 void loop() { }   // jamais atteint : chaque cycle finit en sommeil profond

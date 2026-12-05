@@ -74,6 +74,27 @@ final class TemperatureProbe {
 
     var isWiFiConfigured: Bool = false
 
+    // MARK: Surveillance des seuils
+
+    /// Début de l'écart en cours, `nil` si l'enceinte est dans sa plage.
+    ///
+    /// Un écart n'est pas une alerte : il faut qu'il dure. Cette date sert à
+    /// mesurer cette durée, et elle est remise à `nil` dès le retour dans la
+    /// plage — un aller-retour ne confirme rien.
+    var excursionStartedAt: Date?
+
+    /// Valeur la plus défavorable atteinte pendant l'écart en cours.
+    var excursionWorstValue: Double = 0
+
+    /// Date à laquelle l'alerte a été confirmée et signalée. `nil` tant que
+    /// l'écart est plus court que le délai de tolérance de l'enceinte.
+    var alertRaisedAt: Date?
+
+    /// Date à laquelle l'opérateur a pris connaissance de l'alerte. Tant
+    /// qu'elle est `nil`, la bannière reste à l'écran : une alerte sanitaire
+    /// ne doit pas pouvoir disparaître toute seule.
+    var alertAcknowledgedAt: Date?
+
     var equipment: Equipment?
 
     @Relationship(deleteRule: .cascade, inverse: \ProbeSample.probe)
@@ -103,6 +124,31 @@ extension TemperatureProbe {
 
     var isBatteryLow: Bool { batteryPercent >= 0 && batteryPercent < 15 }
 
+    /// La plage surveillée, héritée de l'enceinte.
+    ///
+    /// C'est l'enceinte qui porte les limites, jamais la sonde : la même
+    /// sonde passée d'une banque réfrigérée à un congélateur doit prendre
+    /// les limites de son nouveau poste, sans qu'on y pense.
+    var monitoredRange: ClosedRange<Double>? {
+        guard let equipment, equipment.type.supportsThresholdAlerts else { return nil }
+        return equipment.acceptedRange
+    }
+
+    var alertDelayMinutes: Int {
+        equipment?.type.alertDelayMinutes ?? 30
+    }
+
+    /// Une alerte confirmée et pas encore vue par quelqu'un.
+    var hasUnacknowledgedAlert: Bool {
+        alertRaisedAt != nil && alertAcknowledgedAt == nil
+    }
+
+    /// Depuis combien de temps dure l'écart en cours.
+    var excursionDuration: TimeInterval? {
+        guard let excursionStartedAt else { return nil }
+        return Date.now.timeIntervalSince(excursionStartedAt)
+    }
+
     /// La vérification annuelle contre un thermomètre étalonné.
     var needsVerification: Bool {
         guard let verifiedAt else { return true }
@@ -111,6 +157,10 @@ extension TemperatureProbe {
 
     /// Ce qu'il faut dire à l'utilisateur, ou `nil` si tout va bien.
     var warning: String? {
+        if hasUnacknowledgedAlert, let since = excursionStartedAt {
+            let duree = Int(Date.now.timeIntervalSince(since) / 60)
+            return "Hors plage depuis \(duree) min — \(AppFormatters.temperature(excursionWorstValue))"
+        }
         if isSilent {
             return "Plus de signal depuis \(lastSeenAt.map(Self.elapsed) ?? "l'installation")."
         }

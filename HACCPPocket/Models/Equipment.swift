@@ -56,6 +56,46 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+
+    /// Minutes d'écart continu avant qu'une sonde confirme une alerte.
+    ///
+    /// ─────────────────────────────────────────────────────────────────────
+    /// C'EST LE RÉGLAGE QUI DÉCIDE SI LA SURVEILLANCE SERA UTILISÉE OU COUPÉE
+    /// ─────────────────────────────────────────────────────────────────────
+    ///
+    /// Une enceinte sort de sa plage plusieurs fois par jour sans que rien
+    /// n'aille mal : dégivrage, livraison, coup de feu, porte restée ouverte
+    /// le temps de sortir un bac. Alerter à la première mesure hors plage,
+    /// c'est une poignée de fausses alertes quotidiennes — et un cuisinier
+    /// qui coupe les notifications avant la fin de la semaine. La
+    /// surveillance est alors pire qu'absente : elle ne préviendra pas le
+    /// jour où le compresseur lâchera pour de bon.
+    ///
+    /// Les délais ci-dessous sont calés sur la durée des incidents normaux :
+    /// un dégivrage de congélateur tient vingt à trente minutes, jamais
+    /// quarante-cinq.
+    ///
+    /// Le maintien au chaud fait exception dans l'autre sens : sous 63 °C,
+    /// la multiplication microbienne reprend en quelques dizaines de
+    /// minutes, et il n'y a pas de dégivrage à tolérer.
+    var alertDelayMinutes: Int {
+        switch self {
+        case .positiveCold:  30
+        case .coldRoom:      30
+        case .displayCase:   30
+        case .negativeCold:  45   // les cycles de dégivrage sont plus longs
+        case .hotHolding:    15   // la zone de danger ne pardonne pas
+        case .blastChiller:  0    // hors plage par construction : pas d'alerte
+        }
+    }
+
+    /// Faux pour la cellule de refroidissement : elle passe volontairement de
+    /// +63 à +10 °C, donc hors plage pendant tout son cycle. Y poser une
+    /// alerte produirait un signal permanent et sans aucun sens.
+    var supportsThresholdAlerts: Bool {
+        self != .blastChiller
+    }
+
     /// Nombre de relevés attendus par jour pour ce type d'équipement.
     var expectedReadingsPerDay: Int {
         switch self {

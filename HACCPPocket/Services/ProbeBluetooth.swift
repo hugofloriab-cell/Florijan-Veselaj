@@ -79,6 +79,14 @@ struct ProbeSettings: Sendable {
     var intervalMinutes: Int = 5
     var calibrationOffset: Double = 0
     var clearBuffer: Bool = false
+
+    /// La plage surveillée, telle que la porte l'enceinte. `nil` désactive
+    /// la surveillance — le cas d'une cellule de refroidissement, hors plage
+    /// par construction pendant tout son cycle.
+    var range: ClosedRange<Double>?
+
+    /// Minutes d'écart continu avant que la sonde confirme l'alerte.
+    var alertDelayMinutes: Int = 30
 }
 
 // MARK: - Le gestionnaire
@@ -122,8 +130,15 @@ final class ProbeBluetooth: NSObject {
     private(set) var pairedOffset: Double = 0
     private(set) var pairedBattery: Int = -1
 
-    /// Appelé à chaque mesure reçue, en direct comme en rattrapage.
+    /// Appelé à chaque mesure reçue en direct.
     var onReading: ((ProbeReadingData) -> Void)?
+
+    /// Appelé une fois, avec tout l'historique récupéré à l'appairage.
+    ///
+    /// Séparé du direct à dessein : un écart ne se juge que sur une suite de
+    /// mesures, et l'historique arrive d'un bloc. Le traiter mesure par
+    /// mesure ferait manquer les épisodes de la nuit.
+    var onHistory: (([ProbeReadingData]) -> Void)?
 
     // MARK: Interne
 
@@ -254,6 +269,8 @@ final class ProbeBluetooth: NSObject {
     private struct Broadcast {
         let isPairingMode: Bool
         let hasWiFi: Bool
+        let isOutOfRange: Bool      // écart en cours, pas encore confirmé
+        let hasConfirmedAlert: Bool // écart qui dure : la sonde l'affirme
         let centidegrees: Int16
         let sequence: UInt32
         let buffered: UInt16
@@ -264,8 +281,10 @@ final class ProbeBluetooth: NSObject {
             guard data.count >= 12, data[0] == 1 else { return nil }
             let b = [UInt8](data)
 
-            isPairingMode = b[1] & 0x01 != 0
-            hasWiFi       = b[1] & 0x02 != 0
+            isPairingMode     = b[1] & 0x01 != 0
+            hasWiFi           = b[1] & 0x02 != 0
+            isOutOfRange      = b[1] & 0x08 != 0
+            hasConfirmedAlert = b[1] & 0x10 != 0
             centidegrees  = Int16(bitPattern: UInt16(b[2]) << 8 | UInt16(b[3]))
             sequence      = UInt32(b[4]) << 24 | UInt32(b[5]) << 16
                           | UInt32(b[6]) << 8  | UInt32(b[7])
@@ -329,6 +348,20 @@ final class ProbeBluetooth: NSObject {
 
         if !s.serverURL.isEmpty, let v = s.serverURL.data(using: .utf8) { append(5, v) }
         if s.clearBuffer { append(6, Data()) }
+
+        // 32767 dit à la sonde de ne surveiller aucun seuil.
+        func centi(_ value: Double?) -> UInt16 {
+            guard let value else { return 32767 }
+            return UInt16(bitPattern: Int16(clamping: Int((value * 100).rounded())))
+        }
+
+        let low = centi(s.range?.lowerBound)
+        let high = centi(s.range?.upperBound)
+        append(7, Data([UInt8(low >> 8),  UInt8(low & 0xFF)]))
+        append(8, Data([UInt8(high >> 8), UInt8(high & 0xFF)]))
+
+        let delay = UInt16(max(0, min(720, s.alertDelayMinutes)))
+        append(9, Data([UInt8(delay >> 8), UInt8(delay & 0xFF)]))
 
         return data
     }
@@ -501,7 +534,7 @@ extension ProbeBluetooth: CBPeripheralDelegate {
             guard !data.isEmpty else {
                 let collected = historyBuffer
                 historyBuffer.removeAll()
-                collected.forEach { onReading?($0) }
+                if !collected.isEmpty { onHistory?(collected) }
                 pairingStatus = collected.isEmpty
                     ? "Sonde associée."
                     : "Sonde associée. \(collected.count) mesures récupérées."
