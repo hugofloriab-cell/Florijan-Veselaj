@@ -54,11 +54,6 @@ final class TemperatureProbe {
     /// Dernière valeur reçue, en degrés.
     var lastValue: Double = 0
 
-    /// Dernier numéro de séquence intégré. Tout ce qui arrive en dessous a
-    /// déjà été enregistré : c'est le garde-fou contre les doublons, puisque
-    /// la sonde rediffuse la même mesure pendant trois secondes.
-    var lastSequence: Int = 0
-
     var batteryPercent: Int = -1       // -1 : inconnue
 
     /// Minutes entre deux mesures, tel que réglé dans la sonde.

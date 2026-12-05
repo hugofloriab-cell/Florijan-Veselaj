@@ -51,83 +51,6 @@ struct ProbeAlerting {
     /// trop tard pour déranger : il reste au registre, sans notification.
     private static let staleAfter: TimeInterval = 12 * 3600
 
-    // MARK: - En direct
-
-    /// Met à jour l'état d'écart d'une sonde à la réception d'une mesure.
-    func evaluate(_ sample: ProbeSample, probe: TemperatureProbe) {
-        guard sample.isUsable, let range = probe.monitoredRange else { return }
-
-        if range.contains(sample.value) {
-            resolve(probe, at: sample.measuredAt)
-            return
-        }
-
-        // Premier écart : on note l'heure, on ne dit rien encore.
-        if probe.excursionStartedAt == nil {
-            probe.excursionStartedAt = sample.measuredAt
-            probe.excursionWorstValue = sample.value
-        } else if Self.isWorse(sample.value, than: probe.excursionWorstValue, range: range) {
-            probe.excursionWorstValue = sample.value
-        }
-
-        guard probe.alertRaisedAt == nil,
-              let started = probe.excursionStartedAt
-        else { return }
-
-        let elapsed = sample.measuredAt.timeIntervalSince(started) / 60
-        guard elapsed >= Double(probe.alertDelayMinutes) else { return }
-
-        raise(probe, at: sample.measuredAt, startedAt: started, range: range)
-    }
-
-    /// Fin d'écart. Ne prévient que si une alerte avait été levée : personne
-    /// n'a besoin d'apprendre qu'un incident qu'il ignorait est terminé.
-    private func resolve(_ probe: TemperatureProbe, at date: Date) {
-        let hadAlert = probe.alertRaisedAt != nil
-        let since = probe.excursionStartedAt
-
-        probe.excursionStartedAt = nil
-        probe.excursionWorstValue = 0
-        probe.alertRaisedAt = nil
-        probe.alertAcknowledgedAt = nil
-
-        guard hadAlert, let since else { return }
-        let minutes = Int(date.timeIntervalSince(since) / 60)
-        Self.notify(
-            identifier: "haccp.probe.resolved.\(probe.serial)",
-            title: "\(probe.label) : retour à la normale",
-            body: "L'écart a duré \(minutes) min. Pensez à renseigner l'action corrective "
-                + "dans le registre.",
-            isCritical: false
-        )
-    }
-
-    private func raise(
-        _ probe: TemperatureProbe,
-        at date: Date,
-        startedAt: Date,
-        range: ClosedRange<Double>
-    ) {
-        probe.alertRaisedAt = date
-        probe.alertAcknowledgedAt = nil
-
-        // Un écart découvert longtemps après coup n'a plus à réveiller
-        // personne : il est déjà au registre, et l'agir est passé.
-        guard Date.now.timeIntervalSince(date) < Self.staleAfter else { return }
-
-        let minutes = Int(date.timeIntervalSince(startedAt) / 60)
-        let worst = AppFormatters.temperature(probe.excursionWorstValue)
-        let bornes = "\(AppFormatters.temperature(range.lowerBound)) à "
-                   + "\(AppFormatters.temperature(range.upperBound))"
-
-        Self.notify(
-            identifier: "haccp.probe.alert.\(probe.serial)",
-            title: "\(probe.label) hors plage",
-            body: "\(worst) depuis \(minutes) min. Plage attendue : \(bornes).",
-            isCritical: true
-        )
-    }
-
     // MARK: - Rattrapage
 
     /// Relit l'historique d'une sonde après une récupération de mesures.
@@ -165,9 +88,24 @@ struct ProbeAlerting {
             Self.keepLonger(&longest, (start, last.measuredAt, worst))
         }
 
-        guard let episode = longest else { return }
+        // Rien d'anormal, et la dernière mesure est dans la plage : l'écart
+        // en cours, s'il y en avait un, est terminé.
+        let backInRange = samples.last.map { range.contains($0.value) } ?? false
+
+        guard let episode = longest,
+              episode.end.timeIntervalSince(episode.start) / 60
+                  >= Double(probe.alertDelayMinutes)
+        else {
+            if backInRange, !probe.hasUnacknowledgedAlert {
+                probe.excursionStartedAt = nil
+                probe.excursionWorstValue = 0
+                probe.alertRaisedAt = nil
+                probe.alertAcknowledgedAt = nil
+            }
+            return
+        }
+
         let minutes = episode.end.timeIntervalSince(episode.start) / 60
-        guard minutes >= Double(probe.alertDelayMinutes) else { return }
 
         // Déjà signalé : ne pas réveiller deux fois pour le même épisode.
         if let raised = probe.alertRaisedAt, raised >= episode.start { return }
@@ -194,6 +132,9 @@ struct ProbeAlerting {
     /// L'opérateur a vu l'alerte. La bannière disparaît, l'écart reste.
     func acknowledge(_ probe: TemperatureProbe) {
         probe.alertAcknowledgedAt = .now
+        probe.alertRaisedAt = nil
+        probe.excursionStartedAt = nil
+        probe.excursionWorstValue = 0
         UNUserNotificationCenter.current().removeDeliveredNotifications(
             withIdentifiers: ["haccp.probe.alert.\(probe.serial)",
                               "haccp.probe.backfill.\(probe.serial)"]

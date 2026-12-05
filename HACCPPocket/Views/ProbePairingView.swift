@@ -2,63 +2,19 @@
 //  ProbePairingView.swift
 //  HACCPPocket
 //
-//  Associer une sonde, comme on associe une imprimante.
+//  Associer une sonde, et voir ce qu'elle raconte.
 //
-//  Le déroulé tient en trois gestes : on appuie sur le bouton de la sonde,
-//  on la choisit dans la liste, on dit à quelle enceinte elle appartient.
-//  Le reste — réseau, période, historique — est rempli d'avance ou récupéré
-//  tout seul.
+//  Le déroulé tient en trois gestes : on passe l'aimant sur la sonde, on la
+//  choisit dans la liste, on dit à quelle enceinte elle appartient. Les
+//  seuils suivent l'enceinte, l'historique arrive tout seul.
+//
+//  Le réseau Wi-Fi ne se règle pas ici : la sonde le lit dans son `config.h`
+//  au moment de la compilation. L'y envoyer par radio n'aurait aucun effet.
 //
 
 import Charts
-import CoreBluetooth
-import Security
 import SwiftData
 import SwiftUI
-
-// MARK: - Le mot de passe du Wi-Fi
-
-/// Gardé dans le trousseau, jamais dans les réglages.
-///
-/// Le mot de passe du Wi-Fi du restaurant est saisi une fois et resservira à
-/// toutes les sondes suivantes. Dans `UserDefaults` il partirait en clair
-/// dans chaque sauvegarde de l'iPhone ; ici, non.
-enum WiFiKeychain {
-
-    private static let account = "haccp.wifi.password"
-
-    static var password: String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8),
-              !value.isEmpty
-        else { return nil }
-        return value
-    }
-
-    static func store(_ value: String) {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(base as CFDictionary)
-
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
-
-        var item = base
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(item as CFDictionary, nil)
-    }
-}
 
 // MARK: - Le panneau dans l'écran Températures
 
@@ -102,15 +58,23 @@ struct ProbePanel: View {
             .disabled(bluetooth.availability != .ready)
 
             if let message = bluetooth.availability.message {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+
+            if let serial = bluetooth.syncingSerial, let status = bluetooth.syncStatus {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("\(serial) — \(status)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
         } header: {
             Text("Sondes sans fil")
         } footer: {
             Text("Une sonde relève la température toute seule, même la nuit et porte fermée. "
+                 + "Ses relevés sont récupérés dès qu'un téléphone passe à portée. "
                  + "Le registre ne retient que les relevés du matin, du soir et les écarts — "
                  + "c'est toujours vous qui les validez.")
         }
@@ -182,13 +146,10 @@ private struct ProbeRow: View {
                 .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(probe.label)
-                    .font(.subheadline.weight(.medium))
+                Text(probe.label).font(.subheadline.weight(.medium))
 
                 if let warning = probe.warning {
-                    Text(warning)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    Text(warning).font(.caption).foregroundStyle(.red)
                 } else {
                     Text(probe.equipment?.name ?? "Non affectée")
                         .font(.caption)
@@ -221,9 +182,7 @@ struct ProbePairingView: View {
 
     @State private var selected: DiscoveredProbe?
     @State private var chosenEquipment: Equipment?
-    @State private var ssid = ""
-    @State private var password = ""
-    @State private var intervalMinutes = 5
+    @State private var intervalMinutes = 30
     @State private var isPairing = false
 
     var body: some View {
@@ -231,11 +190,8 @@ struct ProbePairingView: View {
             Form {
                 instructionsSection
                 discoverySection
-                if selected != nil {
-                    destinationSection
-                    networkSection
-                }
-                if let status = bluetooth.pairingStatus {
+                if selected != nil { destinationSection }
+                if let status = bluetooth.syncStatus, isPairing {
                     Section { Text(status).font(.callout) }
                 }
             }
@@ -244,7 +200,7 @@ struct ProbePairingView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Annuler") {
-                        bluetooth.cancelPairing()
+                        bluetooth.cancel()
                         dismiss()
                     }
                 }
@@ -253,25 +209,19 @@ struct ProbePairingView: View {
                         .disabled(selected == nil || chosenEquipment == nil || isPairing)
                 }
             }
-            .task {
-                bluetooth.startPairingScan()
-                password = WiFiKeychain.password ?? ""
-                // Évite de faire taper un nom de réseau debout devant une
-                // chambre froide. Le mot de passe, lui, iOS ne le donne pas.
-                if let current = await ProbeBluetooth.currentSSID() { ssid = current }
-            }
+            .task { bluetooth.startPairingScan() }
             .onDisappear { bluetooth.stopPairingScan() }
         }
     }
 
     private var instructionsSection: some View {
         Section {
-            Label("Appuyez sur le bouton de la sonde", systemImage: "1.circle.fill")
+            Label("Passez l'aimant sur la sonde", systemImage: "1.circle.fill")
             Label("Choisissez-la dans la liste", systemImage: "2.circle.fill")
             Label("Dites à quelle enceinte elle appartient", systemImage: "3.circle.fill")
         } footer: {
-            Text("La sonde ne se laisse configurer que pendant deux minutes après l'appui "
-                 + "sur son bouton. C'est ce qui empêche quelqu'un de l'extérieur de la régler.")
+            Text("L'aimant n'est pas obligatoire : la sonde s'annonce d'elle-même "
+                 + "régulièrement. Il évite simplement d'attendre son prochain réveil.")
         }
     }
 
@@ -292,11 +242,18 @@ struct ProbePairingView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(probe.name)
-                            Text(probe.signalLabel)
+                            Text(probe.isManualWake
+                                 ? "Réveillée à l'instant"
+                                 : probe.signalLabel)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if let celsius = probe.celsius {
+                            Text(AppFormatters.temperature(celsius))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                         if selected?.id == probe.id {
                             Image(systemName: "checkmark").foregroundStyle(.tint)
                         }
@@ -319,7 +276,7 @@ struct ProbePairingView: View {
             }
 
             Picker("Une mesure toutes les", selection: $intervalMinutes) {
-                ForEach([1, 5, 10, 15, 30, 60], id: \.self) { minutes in
+                ForEach([5, 10, 15, 30, 60], id: \.self) { minutes in
                     Text("\(minutes) min").tag(minutes)
                 }
             }
@@ -354,27 +311,9 @@ struct ProbePairingView: View {
         }
     }
 
-    private var networkSection: some View {
-        Section {
-            TextField("Nom du réseau", text: $ssid)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-
-            SecureField("Mot de passe du Wi-Fi", text: $password)
-
-        } header: {
-            Text("Wi-Fi du restaurant")
-        } footer: {
-            Text("Facultatif. Avec le Wi-Fi, la sonde remonte ses mesures même quand personne "
-                 + "n'est à côté. Sans lui, elles sont récupérées en Bluetooth dès qu'un "
-                 + "téléphone passe à portée — rien n'est perdu, c'est juste plus tardif.")
-        }
-    }
-
     private func pair() {
         guard let probe = selected, let destination = chosenEquipment else { return }
         isPairing = true
-        WiFiKeychain.store(password)
 
         let record = TemperatureProbe(
             serial: probe.name,
@@ -383,20 +322,19 @@ struct ProbePairingView: View {
         )
         record.peripheralUUID = probe.id.uuidString
         record.intervalMinutes = intervalMinutes
-        record.isWiFiConfigured = !ssid.isEmpty
         modelContext.insert(record)
+        // Enregistré tout de suite : l'historique peut arriver dans la
+        // seconde, et il lui faut une sonde connue où se ranger.
+        try? modelContext.save()
 
-        // Les seuils suivent l'enceinte, pas la sonde. La même sonde posée
-        // dans une banque à +4 ou dans un congélateur à −20 prend les
-        // limites de son poste, sans réglage à faire.
+        // Les seuils suivent l'enceinte, pas la sonde : la même sonde posée
+        // dans une banque à +4 ou dans un congélateur à −20 prend les limites
+        // de son poste, sans réglage à faire.
         bluetooth.pair(probe, settings: ProbeSettings(
-            ssid: ssid,
-            password: password,
-            serverURL: "",
             intervalMinutes: intervalMinutes,
-            calibrationOffset: 0,
+            calibrationOffset: nil,
             range: destination.type.supportsThresholdAlerts ? destination.acceptedRange : nil,
-            alertDelayMinutes: destination.type.alertDelayMinutes
+            locationName: destination.name
         ))
     }
 }
@@ -433,12 +371,6 @@ struct ProbeDetailView: View {
                          : (probe.equipment?.formattedRange ?? "—"))
                         .foregroundStyle(.secondary)
                 }
-                LabeledContent("Alerte après") {
-                    Text(probe.monitoredRange == nil
-                         ? "—"
-                         : "\(probe.alertDelayMinutes) min d'écart continu")
-                        .foregroundStyle(.secondary)
-                }
                 LabeledContent("Batterie") {
                     Text(probe.batteryPercent < 0 ? "—" : "\(probe.batteryPercent) %")
                         .foregroundStyle(probe.isBatteryLow ? .red : .secondary)
@@ -456,7 +388,6 @@ struct ProbeDetailView: View {
     /// Ce n'est pas un confort : une sonde non vérifiée rend tout le registre
     /// contestable. Et le DS18B20 n'est donné à ±0,5 °C qu'entre −10 et
     /// +85 °C — dans un congélateur à −20 °C, l'écart peut atteindre 2 °C.
-    /// Le décalage saisi ici est appliqué dans la sonde elle-même.
     private var verificationSection: some View {
         Section {
             LabeledContent("Dernière vérification") {
@@ -479,8 +410,9 @@ struct ProbeDetailView: View {
         } header: {
             Text("Vérification")
         } footer: {
-            Text("Placez un thermomètre étalonné à côté de la sonde, attendez la stabilisation, "
-                 + "puis saisissez sa valeur. L'écart est corrigé dans la sonde. "
+            Text("Plongez la sonde et un thermomètre étalonné dans un bain d'eau glacée, "
+                 + "attendez la stabilisation, puis saisissez la valeur de référence. "
+                 + "La correction part à la sonde à sa prochaine fenêtre radio. "
                  + "À refaire au moins une fois par an.")
         }
     }
@@ -494,8 +426,12 @@ struct ProbeDetailView: View {
         probe.calibrationOffset += reference - probe.lastValue
         probe.verifiedAt = .now
         referenceValue = ""
-        // Le nouveau décalage part à la sonde au prochain appairage : elle
-        // n'est joignable que pendant sa fenêtre de configuration.
+
+        // La sonde dort : le réglage part à sa prochaine fenêtre radio.
+        bluetooth.push(
+            ProbeSettings(calibrationOffset: probe.calibrationOffset),
+            toSerialNamed: probe.advertisedName
+        )
     }
 }
 
@@ -549,7 +485,7 @@ struct ProbeChart: View {
                 ContentUnavailableView(
                     "Aucune mesure",
                     systemImage: "chart.xyaxis.line",
-                    description: Text("Les mesures apparaîtront dès que la sonde sera à portée.")
+                    description: Text("Les relevés arriveront à la prochaine fenêtre radio.")
                 )
             }
         }

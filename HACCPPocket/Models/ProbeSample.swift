@@ -41,11 +41,12 @@ final class ProbeSample {
 
     var qualityRawValue: Int = 0
 
-    /// Numéro de séquence de la sonde : l'anti-doublon.
-    var sequence: Int = 0
-
-    /// Vrai si la mesure est arrivée par l'historique plutôt qu'en direct.
-    /// Sa date est alors reconstituée, donc un peu moins sûre.
+    /// Vrai pour toute mesure venue de l'historique de la sonde — c'est-à-dire
+    /// toutes, aujourd'hui.
+    ///
+    /// Le champ reste : une saisie manuelle ou une sonde filaire branchée en
+    /// direct donneraient des mesures qui ne sont pas des rattrapages, et la
+    /// distinction compte pour juger de la fiabilité de l'horodatage.
     var isBackfilled: Bool = false
 
     var probe: TemperatureProbe?
@@ -54,14 +55,12 @@ final class ProbeSample {
         measuredAt: Date,
         value: Double,
         quality: SampleQuality,
-        sequence: Int,
         isBackfilled: Bool,
         probe: TemperatureProbe?
     ) {
         self.measuredAt = measuredAt
         self.value = value
         self.qualityRawValue = quality.rawValue
-        self.sequence = sequence
         self.isBackfilled = isBackfilled
         self.probe = probe
     }

@@ -43,55 +43,65 @@ struct ProbeRecorder {
     /// Durée de conservation des mesures brutes.
     static let sampleRetention: TimeInterval = 90 * 24 * 3600
 
-    // MARK: - Entrée
+    // MARK: - L'annonce : ce qui s'affiche
 
-    /// Range une mesure. Sans effet si elle est déjà connue.
-    func record(_ reading: ProbeReadingData) {
-        guard let probe = probe(serial: reading.serial) else { return }
+    /// Met à jour ce qu'on sait d'une sonde à partir de son annonce.
+    ///
+    /// Rien n'est enregistré ici. Une annonce n'a pas d'horodatage fiable,
+    /// elle se répète pendant toute la fenêtre radio, et rien ne garantit
+    /// qu'on les a toutes vues : en faire des relevés produirait un registre
+    /// criblé de doublons et de trous. Le registre vient de l'historique,
+    /// qui lui est acquitté relevé par relevé.
+    func updateStatus(_ status: ProbeStatus) {
+        guard let probe = probe(serial: status.serial) else { return }
 
-        // La sonde rediffuse, et l'historique recoupe le direct : on vérifie
-        // par la séquence, qui est le seul identifiant fiable d'une mesure.
-        if !reading.isBackfilled, reading.sequence <= probe.lastSequence { return }
-        if reading.isBackfilled, hasSample(probe: probe, at: reading.measuredAt) { return }
-
-        let sample = ProbeSample(
-            measuredAt: reading.measuredAt,
-            value: reading.value,
-            quality: reading.quality,
-            sequence: reading.sequence,
-            isBackfilled: reading.isBackfilled,
-            probe: probe
-        )
-        context.insert(sample)
-
-        if !reading.isBackfilled {
-            probe.lastSequence = reading.sequence
-            probe.lastSeenAt = reading.measuredAt
-            if reading.quality != .failure { probe.lastValue = reading.value }
-        }
-
-        if reading.quality != .failure {
-            promoteIfOutOfRange(sample, probe: probe)
-            if !reading.isBackfilled {
-                ProbeAlerting(context: context).evaluate(sample, probe: probe)
-            }
-        }
+        probe.lastSeenAt = status.seenAt
+        probe.batteryPercent = Int(status.batteryPercent)
+        if let celsius = status.celsius { probe.lastValue = celsius }
     }
 
-    /// Range un historique récupéré d'un coup, puis le relit.
+    // MARK: - L'historique : ce qui fait foi
+
+    /// Range un historique récupéré, et le relit d'un bloc.
     ///
-    /// L'écart ne se juge pas mesure par mesure mais sur une suite : une
-    /// sonde sans Wi-Fi peut rendre une nuit entière le matin venu, et
-    /// l'épisode de trois heures du vendredi soir doit ressortir même si
-    /// l'app ne l'a pas vu arriver.
-    func recordHistory(_ readings: [ProbeReadingData]) {
-        guard let serial = readings.first?.serial,
-              let probe = probe(serial: serial)
-        else { return }
+    /// L'appelant acquitte la sonde dès que cette fonction rend la main :
+    /// tout doit donc être écrit avant d'en sortir, d'où l'enregistrement
+    /// explicite en fin de parcours.
+    ///
+    /// La relecture d'ensemble n'est pas un luxe : un écart ne se juge que
+    /// sur une suite de mesures, et une sonde peut rendre une nuit entière
+    /// d'un coup le matin venu. L'épisode de trois heures du vendredi soir
+    /// doit ressortir même si l'application dormait.
+    func recordHistory(_ serial: String, _ readings: [ProbeReadingData]) {
+        guard let probe = probe(serial: serial), !readings.isEmpty else { return }
 
         for reading in readings.sorted(by: { $0.measuredAt < $1.measuredAt }) {
-            record(reading)
+            guard !hasSample(probe: probe, at: reading.measuredAt) else { continue }
+
+            let sample = ProbeSample(
+                measuredAt: reading.measuredAt,
+                value: reading.value,
+                quality: reading.quality,
+                isBackfilled: true,
+                probe: probe
+            )
+            context.insert(sample)
+
+            if reading.quality != .failure {
+                promoteIfOutOfRange(sample, probe: probe)
+            }
         }
+
+        if let last = readings.max(by: { $0.measuredAt < $1.measuredAt }) {
+            probe.lastSeenAt = .now
+            probe.batteryPercent = last.batteryPercent
+            if last.quality != .failure { probe.lastValue = last.value }
+        }
+
+        // Écrit avant que l'appelant n'acquitte : l'acquittement efface les
+        // relevés dans la sonde, il ne doit porter que sur du déjà rangé.
+        try? context.save()
+
         ProbeAlerting(context: context).reviewBackfill(probe: probe)
     }
 

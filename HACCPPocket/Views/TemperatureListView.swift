@@ -95,8 +95,8 @@ struct TemperatureListView: View {
                 // et `start()` comme les abonnements sont idempotents.
                 let recorder = ProbeRecorder(context: modelContext)
 
-                probeBluetooth.onReading = { recorder.record($0) }
-                probeBluetooth.onHistory = { recorder.recordHistory($0) }
+                probeBluetooth.onStatus  = { recorder.updateStatus($0) }
+                probeBluetooth.onHistory = { recorder.recordHistory($0, $1) }
 
                 probeBluetooth.start()
                 probeBluetooth.startCollecting()

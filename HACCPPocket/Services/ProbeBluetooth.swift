@@ -2,91 +2,85 @@
 //  ProbeBluetooth.swift
 //  HACCPPocket
 //
-//  Le lien avec les sondes sans fil.
+//  Le lien avec les sondes.
 //
 //  ─────────────────────────────────────────────────────────────────────────
-//  DEUX MODES, ET UN SEUL SERT TOUS LES JOURS
+//  DEUX CANAUX, DEUX RÔLES, ET IL NE FAUT PAS LES CONFONDRE
 //  ─────────────────────────────────────────────────────────────────────────
 //
-//  COLLECTE — c'est le mode normal, et il ne se connecte à rien. La sonde
-//  met sa mesure dans sa trame d'annonce ; l'app écoute. Pas d'appairage, pas
-//  de connexion, pas de déconnexion intempestive, et surtout : dix sondes
-//  sont écoutées en même temps, ce qu'une connexion ne permettrait pas.
+//  L'ANNONCE donne la température du moment, sans connexion. Dix sondes sont
+//  lues en même temps, en passant dans le couloir. C'est ce qui s'affiche à
+//  l'écran — et ce n'est JAMAIS enregistré au registre : une annonce n'a pas
+//  d'horodatage fiable, elle se répète, et rien ne garantit qu'on les a
+//  toutes vues.
 //
-//  APPAIRAGE — deux minutes, après un appui sur le bouton de la sonde. C'est
-//  le seul moment où l'app se connecte vraiment : pour lire le numéro de
-//  série, régler la période, poser les identifiants Wi-Fi et récupérer
-//  l'historique accumulé.
+//  L'HISTORIQUE est la source de vérité. La sonde garde ses relevés jusqu'à
+//  ce qu'on les acquitte ; l'application se connecte, les lit, les range,
+//  puis seulement acquitte. Si la connexion tombe au milieu, rien n'est
+//  perdu : on recommencera.
 //
 //  ─────────────────────────────────────────────────────────────────────────
-//  POURQUOI LE FILTRE PAR UUID DE SERVICE N'EST PAS NÉGOCIABLE
+//  L'ACQUITTEMENT EST LA SEULE OPÉRATION DESTRUCTRICE DU PROTOCOLE
 //  ─────────────────────────────────────────────────────────────────────────
 //
-//  iOS n'autorise le scan en arrière-plan que filtré sur des UUID de service
-//  précis : `scanForPeripherals(withServices: nil)` ne rend rien dès que
-//  l'app n'est plus au premier plan. Or une app de cuisine passe sa journée
-//  en arrière-plan. D'où l'UUID 0xFFE0 dans la trame, et le mode
-//  « bluetooth-central » dans les capacités du projet.
-//
-//  Effet de bord heureux du sommeil profond : entre deux réveils la sonde
-//  disparaît complètement, donc iOS la redécouvre à chaque fois. On reçoit
-//  ses mesures en arrière-plan sans avoir à demander les doublons, qui eux
-//  sont ignorés hors premier plan.
+//  La commande 0x03 fait oublier ses relevés à la sonde. Elle ne part donc
+//  qu'une fois les mesures écrites en base, jamais avant. L'oublier serait
+//  pire : le tampon fait 512 relevés, soit dix jours à trente minutes, après
+//  quoi la sonde écrase les plus anciens et lève TAMPON_PLEIN. Un registre
+//  troué, sans que personne ne l'ait demandé.
 //
 
 import CoreBluetooth
 import Foundation
-import NetworkExtension
 import Observation
 
-// MARK: - Ce qui circule
+// MARK: - Ce qui remonte
 
-/// Une mesure, telle que l'app la comprend.
+/// L'état courant d'une sonde, lu dans son annonce. Pour l'affichage.
+struct ProbeStatus: Sendable {
+    let serial: String
+    let celsius: Double?
+    let batteryPercent: Int
+    let pending: Int
+    let flags: ProbeProtocol.Flags
+    let seenAt: Date
+}
+
+/// Un relevé daté, venu de l'historique. Pour le registre.
 struct ProbeReadingData: Sendable, Identifiable {
-    var id: String { "\(serial)-\(sequence)" }
+    var id: String { "\(serial)-\(measuredAt.timeIntervalSince1970)" }
 
     let serial: String
     let measuredAt: Date
     let value: Double
     let quality: SampleQuality
-    let sequence: Int
-    let isBackfilled: Bool
+    let batteryPercent: Int
 }
 
-/// Une sonde vue pendant un scan d'appairage.
+/// Une sonde vue pendant un scan.
 struct DiscoveredProbe: Identifiable, Sendable {
-    let id: UUID                  // identifiant CoreBluetooth
+    let id: UUID
     let name: String
     let rssi: Int
-    let isPairingMode: Bool
+    let celsius: Double?
+    let isManualWake: Bool
 
-    /// Bon signal à moins de dix mètres. Sert à trier : la sonde qu'on tient
-    /// en main doit arriver en tête, pas celle du voisin.
     var signalLabel: String {
         switch rssi {
-        case (-55)...:    "Très proche"
+        case (-55)...:      "Très proche"
         case (-70)..<(-55): "Proche"
-        default:          "Éloignée"
+        default:            "Éloignée"
         }
     }
 }
 
-/// Ce qu'on écrit dans la sonde pendant l'appairage.
+/// Ce qu'on écrit dans la sonde. Le Wi-Fi n'y figure pas : il se règle dans
+/// `config.h` à la compilation du micrologiciel, pas par radio.
 struct ProbeSettings: Sendable {
-    var ssid: String = ""
-    var password: String = ""
-    var serverURL: String = ""
-    var intervalMinutes: Int = 5
-    var calibrationOffset: Double = 0
-    var clearBuffer: Bool = false
-
-    /// La plage surveillée, telle que la porte l'enceinte. `nil` désactive
-    /// la surveillance — le cas d'une cellule de refroidissement, hors plage
-    /// par construction pendant tout son cycle.
+    var intervalMinutes: Int?
+    var calibrationOffset: Double?
     var range: ClosedRange<Double>?
-
-    /// Minutes d'écart continu avant que la sonde confirme l'alerte.
-    var alertDelayMinutes: Int = 30
+    var locationName: String?
 }
 
 // MARK: - Le gestionnaire
@@ -94,15 +88,6 @@ struct ProbeSettings: Sendable {
 @MainActor
 @Observable
 final class ProbeBluetooth: NSObject {
-
-    // Diffusion : UUID 16 bits présent dans chaque trame d'annonce.
-    static let broadcastService = CBUUID(string: "FFE0")
-
-    // Configuration : service 128 bits, visible seulement en appairage.
-    static let configService  = CBUUID(string: "7F2C1A00-9B3E-4D51-8A16-0C5F7E2B4D90")
-    static let settingsChar   = CBUUID(string: "7F2C1A01-9B3E-4D51-8A16-0C5F7E2B4D90")
-    static let historyChar    = CBUUID(string: "7F2C1A02-9B3E-4D51-8A16-0C5F7E2B4D90")
-    static let stateChar      = CBUUID(string: "7F2C1A03-9B3E-4D51-8A16-0C5F7E2B4D90")
 
     enum Availability {
         case starting, unauthorized, off, ready
@@ -119,46 +104,55 @@ final class ProbeBluetooth: NSObject {
 
     private(set) var availability: Availability = .starting
     private(set) var isCollecting = false
-
-    /// Sondes vues pendant un appairage, la plus proche en tête.
     private(set) var discovered: [DiscoveredProbe] = []
+    private(set) var syncStatus: String?
+    private(set) var syncingSerial: String?
 
-    /// Où en est l'appairage en cours.
-    private(set) var pairingStatus: String?
-    private(set) var pairedSerial: String?
-    private(set) var pairedInterval: Int = 5
-    private(set) var pairedOffset: Double = 0
-    private(set) var pairedBattery: Int = -1
+    /// Annonce reçue : température du moment, batterie, drapeaux.
+    var onStatus: ((ProbeStatus) -> Void)?
 
-    /// Appelé à chaque mesure reçue en direct.
-    var onReading: ((ProbeReadingData) -> Void)?
+    /// Historique complet d'une sonde. **Doit avoir rangé les mesures quand
+    /// la fermeture rend la main** : l'acquittement part juste après.
+    var onHistory: ((String, [ProbeReadingData]) -> Void)?
 
-    /// Appelé une fois, avec tout l'historique récupéré à l'appairage.
-    ///
-    /// Séparé du direct à dessein : un écart ne se juge que sur une suite de
-    /// mesures, et l'historique arrive d'un bloc. Le traiter mesure par
-    /// mesure ferait manquer les épisodes de la nuit.
-    var onHistory: (([ProbeReadingData]) -> Void)?
+    /// Va chercher l'historique dès qu'une sonde annonce des relevés en
+    /// attente. C'est le fonctionnement normal : le cuisinier n'a rien à
+    /// demander, il lui suffit de passer à portée.
+    var automaticSync = true
 
     // MARK: Interne
 
     @ObservationIgnored private var central: CBCentralManager?
-    @ObservationIgnored private var connected: CBPeripheral?
-    @ObservationIgnored private var settingsCharacteristic: CBCharacteristic?
-    @ObservationIgnored private var pendingSettings: ProbeSettings?
-    @ObservationIgnored private var historyBuffer: [ProbeReadingData] = []
+    @ObservationIgnored private var session: SyncSession?
+    @ObservationIgnored private var lastSync: [String: Date] = [:]
     @ObservationIgnored private var isPairingScan = false
 
-    /// Dernière séquence intégrée par sonde. La sonde rediffuse la même
-    /// mesure pendant trois secondes : sans ce filtre, une mesure unique
-    /// arriverait trente fois.
-    @ObservationIgnored private var lastSequence: [String: Int] = [:]
+    /// Une session de récupération en cours.
+    private final class SyncSession {
+        let peripheral: CBPeripheral
+        var serial: String
+        var settings: ProbeSettings
+        var command: CBCharacteristic?
+        var state: ProbeProtocol.State?
+        var records: [ProbeProtocol.HistoryPacket.Record] = []
+        var lastIndex: Int = -1
+        var isPairing: Bool
 
-    override init() {
-        super.init()
+        init(peripheral: CBPeripheral, serial: String, settings: ProbeSettings, isPairing: Bool) {
+            self.peripheral = peripheral
+            self.serial = serial
+            self.settings = settings
+            self.isPairing = isPairing
+        }
     }
 
-    /// À appeler une fois, au démarrage. Déclenche la demande d'autorisation.
+    /// Délai minimal entre deux récupérations pour une même sonde. Une
+    /// fenêtre d'annonce dure quinze secondes et se répète : sans ce verrou,
+    /// l'application se reconnecterait en boucle pour rien.
+    private static let syncCooldown: TimeInterval = 120
+
+    override init() { super.init() }
+
     func start() {
         guard central == nil else { return }
         central = CBCentralManager(
@@ -168,14 +162,14 @@ final class ProbeBluetooth: NSObject {
         )
     }
 
-    // MARK: - Collecte
+    // MARK: - Écoute
 
     func startCollecting() {
         guard let central, central.state == .poweredOn else { return }
         isPairingScan = false
         isCollecting = true
         central.scanForPeripherals(
-            withServices: [Self.broadcastService],
+            withServices: [ProbeProtocol.service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
     }
@@ -185,185 +179,81 @@ final class ProbeBluetooth: NSObject {
         central?.stopScan()
     }
 
-    /// Remet les compteurs à zéro : utile après une remise à zéro de sonde,
-    /// dont la séquence repart de 1 et paraîtrait donc déjà connue.
-    func forgetSequences() {
-        lastSequence.removeAll()
-    }
-
     // MARK: - Appairage
 
-    /// Cherche les sondes en attente d'appairage.
+    /// Cherche les sondes à portée.
     ///
-    /// Elles ne répondent que dans les deux minutes qui suivent un appui sur
-    /// leur bouton : c'est la seule barrière qui protège le mot de passe du
-    /// Wi-Fi, et c'est la bonne. Qui n'a pas la sonde en main n'écrit rien.
+    /// Il n'y a pas de « mode appairage » : la sonde s'annonce d'elle-même à
+    /// chaque fenêtre radio. Passer l'aimant, ou appuyer sur le bouton, en
+    /// ouvre une de deux minutes — c'est ce qu'on demande à l'utilisateur,
+    /// non parce que c'est obligatoire, mais pour ne pas le faire attendre
+    /// le prochain réveil.
     func startPairingScan() {
         guard let central, central.state == .poweredOn else { return }
         discovered.removeAll()
-        pairingStatus = "Recherche…"
+        syncStatus = "Recherche…"
         isPairingScan = true
         central.scanForPeripherals(
-            withServices: [Self.configService],
+            withServices: [ProbeProtocol.service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
     }
 
     func stopPairingScan() {
         isPairingScan = false
-        central?.stopScan()
-        if isCollecting { startCollecting() }
+        syncStatus = nil
+        if isCollecting { startCollecting() } else { central?.stopScan() }
     }
 
+    /// Se connecte, applique les réglages, récupère l'historique, acquitte.
     func pair(_ probe: DiscoveredProbe, settings: ProbeSettings) {
-        guard let central,
-              let peripheral = central.retrievePeripherals(withIdentifiers: [probe.id]).first
-        else {
-            pairingStatus = "Sonde introuvable, recommencez."
-            return
-        }
+        connect(identifier: probe.id, serial: probe.name, settings: settings, isPairing: true)
+    }
 
-        central.stopScan()
-        isPairingScan = false
+    /// Renvoie des réglages à une sonde déjà connue, à sa prochaine fenêtre.
+    func push(_ settings: ProbeSettings, toSerialNamed serial: String) {
+        pendingSettings[serial] = settings
+    }
 
-        pendingSettings = settings
-        historyBuffer.removeAll()
-        connected = peripheral
+    @ObservationIgnored private var pendingSettings: [String: ProbeSettings] = [:]
+
+    func cancel() {
+        if let session { central?.cancelPeripheralConnection(session.peripheral) }
+        session = nil
+        syncingSerial = nil
+        syncStatus = nil
+    }
+
+    private func connect(
+        identifier: UUID,
+        serial: String,
+        settings: ProbeSettings,
+        isPairing: Bool
+    ) {
+        guard session == nil,
+              let central,
+              let peripheral = central.retrievePeripherals(withIdentifiers: [identifier]).first
+        else { return }
+
+        let new = SyncSession(
+            peripheral: peripheral,
+            serial: serial,
+            settings: settings,
+            isPairing: isPairing
+        )
+        session = new
+        syncingSerial = serial
+        syncStatus = "Connexion à \(serial)…"
+
         peripheral.delegate = self
-        pairingStatus = "Connexion…"
         central.connect(peripheral)
     }
 
-    func cancelPairing() {
-        if let connected { central?.cancelPeripheralConnection(connected) }
-        connected = nil
-        pendingSettings = nil
-        pairingStatus = nil
-        if isCollecting { startCollecting() }
-    }
-
-    // MARK: - Le Wi-Fi courant de l'iPhone
-
-    /// Le SSID du réseau auquel l'iPhone est connecté.
-    ///
-    /// Évite de faire taper un nom de réseau à un cuisinier debout devant une
-    /// chambre froide. Le mot de passe, lui, iOS ne le donnera jamais : il
-    /// faut le saisir une fois, et l'app le garde pour les sondes suivantes.
-    ///
-    /// Demande la capacité « Access WiFi Information » et l'autorisation de
-    /// localisation. Sans elles, rend `nil` — on retombe sur la saisie
-    /// manuelle, ce qui marche aussi.
-    static func currentSSID() async -> String? {
-        await withCheckedContinuation { continuation in
-            NEHotspotNetwork.fetchCurrent { network in
-                continuation.resume(returning: network?.ssid)
-            }
-        }
-    }
-
-    // MARK: - Décodage de la trame d'annonce
-
-    /// Les douze octets de données de service. Toute trame d'une autre
-    /// longueur ou d'une autre version est ignorée : un appareil tiers peut
-    /// très bien diffuser sur 0xFFE0.
-    private struct Broadcast {
-        let isPairingMode: Bool
-        let hasWiFi: Bool
-        let isOutOfRange: Bool      // écart en cours, pas encore confirmé
-        let hasConfirmedAlert: Bool // écart qui dure : la sonde l'affirme
-        let centidegrees: Int16
-        let sequence: UInt32
-        let buffered: UInt16
-        let battery: UInt8
-        let quality: SampleQuality
-
-        init?(_ data: Data) {
-            guard data.count >= 12, data[0] == 1 else { return nil }
-            let b = [UInt8](data)
-
-            isPairingMode     = b[1] & 0x01 != 0
-            hasWiFi           = b[1] & 0x02 != 0
-            isOutOfRange      = b[1] & 0x08 != 0
-            hasConfirmedAlert = b[1] & 0x10 != 0
-            centidegrees  = Int16(bitPattern: UInt16(b[2]) << 8 | UInt16(b[3]))
-            sequence      = UInt32(b[4]) << 24 | UInt32(b[5]) << 16
-                          | UInt32(b[6]) << 8  | UInt32(b[7])
-            buffered      = UInt16(b[8]) << 8 | UInt16(b[9])
-            battery       = b[10]
-            quality       = SampleQuality(rawValue: Int(b[11])) ?? .ok
-        }
-    }
-
-    /// Huit octets par enregistrement d'historique.
-    private static func decodeHistory(_ data: Data, serial: String, baseSequence: Int)
-        -> [ProbeReadingData] {
-
-        var out: [ProbeReadingData] = []
-        let now = Date.now
-        let count = data.count / 8
-
-        for i in 0..<count {
-            let b = [UInt8](data[(i * 8)..<(i * 8 + 8)])
-
-            let age = UInt32(b[0]) << 24 | UInt32(b[1]) << 16
-                    | UInt32(b[2]) << 8  | UInt32(b[3])
-            let centi = Int16(bitPattern: UInt16(b[4]) << 8 | UInt16(b[5]))
-            let quality = SampleQuality(rawValue: Int(b[6])) ?? .ok
-
-            // Une semaine d'âge : la sonde a redémarré, son compteur est faux.
-            guard age < 7 * 24 * 3600 else { continue }
-
-            out.append(ProbeReadingData(
-                serial: serial,
-                measuredAt: now.addingTimeInterval(-Double(age)),
-                value: Double(centi) / 100.0,
-                quality: quality,
-                sequence: baseSequence + i,
-                isBackfilled: true
-            ))
-        }
-        return out
-    }
-
-    /// Construit la trame TLV attendue par le micrologiciel.
-    private static func encode(_ s: ProbeSettings) -> Data {
-        var data = Data()
-
-        func append(_ type: UInt8, _ value: Data) {
-            guard value.count <= 255 else { return }
-            data.append(type)
-            data.append(UInt8(value.count))
-            data.append(value)
-        }
-
-        if !s.ssid.isEmpty,     let v = s.ssid.data(using: .utf8)     { append(1, v) }
-        if !s.password.isEmpty, let v = s.password.data(using: .utf8) { append(2, v) }
-
-        let interval = UInt16(max(1, min(240, s.intervalMinutes)))
-        append(3, Data([UInt8(interval >> 8), UInt8(interval & 0xFF)]))
-
-        let offset = Int16(clamping: Int((s.calibrationOffset * 100).rounded()))
-        let raw = UInt16(bitPattern: offset)
-        append(4, Data([UInt8(raw >> 8), UInt8(raw & 0xFF)]))
-
-        if !s.serverURL.isEmpty, let v = s.serverURL.data(using: .utf8) { append(5, v) }
-        if s.clearBuffer { append(6, Data()) }
-
-        // 32767 dit à la sonde de ne surveiller aucun seuil.
-        func centi(_ value: Double?) -> UInt16 {
-            guard let value else { return 32767 }
-            return UInt16(bitPattern: Int16(clamping: Int((value * 100).rounded())))
-        }
-
-        let low = centi(s.range?.lowerBound)
-        let high = centi(s.range?.upperBound)
-        append(7, Data([UInt8(low >> 8),  UInt8(low & 0xFF)]))
-        append(8, Data([UInt8(high >> 8), UInt8(high & 0xFF)]))
-
-        let delay = UInt16(max(0, min(720, s.alertDelayMinutes)))
-        append(9, Data([UInt8(delay >> 8), UInt8(delay & 0xFF)]))
-
-        return data
+    private func finish(_ message: String?) {
+        if let session { central?.cancelPeripheralConnection(session.peripheral) }
+        session = nil
+        syncingSerial = nil
+        syncStatus = message
     }
 }
 
@@ -376,12 +266,9 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         case .poweredOn:
             availability = .ready
             if isCollecting { startCollecting() }
-        case .unauthorized:
-            availability = .unauthorized
-        case .poweredOff:
-            availability = .off
-        default:
-            availability = .starting
+        case .unauthorized: availability = .unauthorized
+        case .poweredOff:   availability = .off
+        default:            availability = .starting
         }
     }
 
@@ -391,56 +278,64 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        if isPairingScan {
-            let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-                ?? peripheral.name ?? "Sonde"
+        let serial = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            ?? peripheral.name
+            ?? peripheral.identifier.uuidString
 
+        // Les données constructeur voyagent dans la réponse au scan ; iOS les
+        // fusionne avec l'annonce, mais seulement en scan actif.
+        let frame = (advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
+            .flatMap { ProbeProtocol.Broadcast(manufacturerData: $0) }
+
+        if isPairingScan {
             let entry = DiscoveredProbe(
                 id: peripheral.identifier,
-                name: name,
+                name: serial,
                 rssi: RSSI.intValue,
-                isPairingMode: true
+                celsius: frame?.celsius,
+                isManualWake: frame?.flags.contains(.manualWake) ?? false
             )
-
             if let index = discovered.firstIndex(where: { $0.id == entry.id }) {
                 discovered[index] = entry
             } else {
                 discovered.append(entry)
             }
-            // La sonde qu'on tient en main doit arriver en tête.
-            discovered.sort { $0.rssi > $1.rssi }
+            // L'aimant d'abord, le signal ensuite : la sonde qu'on vient de
+            // réveiller est celle qu'on tient en main.
+            discovered.sort {
+                $0.isManualWake == $1.isManualWake ? $0.rssi > $1.rssi : $0.isManualWake
+            }
             return
         }
 
-        guard
-            let services = advertisementData[CBAdvertisementDataServiceDataKey]
-                as? [CBUUID: Data],
-            let payload = services[Self.broadcastService],
-            let frame = Broadcast(payload)
-        else { return }
+        guard let frame else { return }
 
-        // Le nom diffusé porte le numéro de série : « HACCP-C456 ».
-        let serial = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-            ?? peripheral.name ?? peripheral.identifier.uuidString
-
-        // La sonde rediffuse trois secondes : on ne garde que du nouveau.
-        let sequence = Int(frame.sequence)
-        guard sequence > (lastSequence[serial] ?? -1) else { return }
-        lastSequence[serial] = sequence
-
-        onReading?(ProbeReadingData(
+        onStatus?(ProbeStatus(
             serial: serial,
-            measuredAt: .now,
-            value: Double(frame.centidegrees) / 100.0,
-            quality: frame.quality,
-            sequence: sequence,
-            isBackfilled: false
+            celsius: frame.celsius,
+            batteryPercent: Int(frame.batteryPercent),
+            pending: Int(frame.pending),
+            flags: frame.flags,
+            seenAt: .now
         ))
+
+        // Des relevés attendent : on va les chercher pendant que la fenêtre
+        // radio est ouverte. C'est maintenant ou dans trente minutes.
+        guard automaticSync, session == nil, frame.pending > 0 else { return }
+        if let last = lastSync[serial],
+           Date.now.timeIntervalSince(last) < Self.syncCooldown { return }
+
+        connect(
+            identifier: peripheral.identifier,
+            serial: serial,
+            settings: pendingSettings.removeValue(forKey: serial) ?? ProbeSettings(),
+            isPairing: false
+        )
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        pairingStatus = "Lecture de la sonde…"
-        peripheral.discoverServices([Self.configService])
+        syncStatus = "Lecture…"
+        peripheral.discoverServices([ProbeProtocol.service])
     }
 
     func centralManager(
@@ -448,8 +343,7 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         didFailToConnect peripheral: CBPeripheral,
         error: Error?
     ) {
-        pairingStatus = "Connexion impossible. Rappuyez sur le bouton de la sonde."
-        connected = nil
+        finish("Connexion impossible. Repassez l'aimant sur la sonde.")
     }
 
     func centralManager(
@@ -457,8 +351,11 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
-        connected = nil
-        settingsCharacteristic = nil
+        // Une déconnexion en plein déversement n'a rien perdu : faute
+        // d'acquittement, la sonde garde tout et on recommencera.
+        if session != nil { syncStatus = "Interrompu, la sonde a tout gardé." }
+        session = nil
+        syncingSerial = nil
         if isCollecting { startCollecting() }
     }
 }
@@ -468,13 +365,14 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
 extension ProbeBluetooth: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let service = peripheral.services?.first(where: { $0.uuid == Self.configService })
-        else {
-            pairingStatus = "Cette sonde ne répond pas au bon protocole."
-            return
-        }
+        guard let service = peripheral.services?
+            .first(where: { $0.uuid == ProbeProtocol.service })
+        else { return finish("Cette sonde ne parle pas le bon protocole.") }
+
         peripheral.discoverCharacteristics(
-            [Self.settingsChar, Self.historyChar, Self.stateChar],
+            [ProbeProtocol.stateCharacteristic,
+             ProbeProtocol.historyCharacteristic,
+             ProbeProtocol.commandCharacteristic],
             for: service
         )
     }
@@ -486,12 +384,13 @@ extension ProbeBluetooth: CBPeripheralDelegate {
     ) {
         for characteristic in service.characteristics ?? [] {
             switch characteristic.uuid {
-            case Self.stateChar:
-                peripheral.readValue(for: characteristic)
-            case Self.settingsChar:
-                settingsCharacteristic = characteristic
-            case Self.historyChar:
+            case ProbeProtocol.historyCharacteristic:
                 peripheral.setNotifyValue(true, for: characteristic)
+            case ProbeProtocol.commandCharacteristic:
+                session?.command = characteristic
+            case ProbeProtocol.stateCharacteristic:
+                peripheral.setNotifyValue(true, for: characteristic)
+                peripheral.readValue(for: characteristic)
             default:
                 break
             }
@@ -503,55 +402,120 @@ extension ProbeBluetooth: CBPeripheralDelegate {
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard let data = characteristic.value else { return }
+        guard let session, let data = characteristic.value else { return }
 
         switch characteristic.uuid {
 
-        case Self.stateChar:
-            guard data.count >= 12, data[0] == 1 else { return }
-            let b = [UInt8](data)
-            let serialValue = UInt32(b[1]) << 24 | UInt32(b[2]) << 16
-                            | UInt32(b[3]) << 8  | UInt32(b[4])
+        case ProbeProtocol.stateCharacteristic:
+            guard let state = ProbeProtocol.State(data) else { return }
+            let isFirst = session.state == nil
+            session.state = state
+            guard isFirst, let command = session.command else { return }
 
-            pairedSerial   = String(format: "HACCP-%04X", serialValue & 0xFFFF)
-            pairedInterval = Int(UInt16(b[5]) << 8 | UInt16(b[6]))
-            pairedOffset   = Double(Int16(bitPattern: UInt16(b[7]) << 8 | UInt16(b[8]))) / 100
-            pairedBattery  = b[9] == 0xFF ? -1 : Int(b[9])
+            // Les réglages d'abord : si la connexion tombe pendant le
+            // déversement, ils seront au moins passés.
+            applySettings(session.settings, state: state, to: peripheral, command)
 
-            // Les réglages ne partent qu'une fois la sonde identifiée :
-            // écrire à l'aveugle risquerait de configurer la voisine.
-            if let settings = pendingSettings, let characteristic = settingsCharacteristic {
-                pairingStatus = "Envoi des réglages…"
+            // Puis le déversement, depuis le début de ce qui attend.
+            syncStatus = state.pending == 0
+                ? "Sonde à jour."
+                : "Récupération de \(state.pending) relevés…"
+
+            if state.pending == 0 {
+                lastSync[session.serial] = .now
+                finish(session.isPairing ? "Sonde associée." : nil)
+            } else {
                 peripheral.writeValue(
-                    Self.encode(settings),
-                    for: characteristic,
-                    type: .withResponse
+                    ProbeProtocol.Command.dumpHistory(from: 0).data,
+                    for: command, type: .withResponse
                 )
             }
 
-        case Self.historyChar:
-            // Paquet vide : l'historique est terminé.
-            guard !data.isEmpty else {
-                let collected = historyBuffer
-                historyBuffer.removeAll()
-                if !collected.isEmpty { onHistory?(collected) }
-                pairingStatus = collected.isEmpty
-                    ? "Sonde associée."
-                    : "Sonde associée. \(collected.count) mesures récupérées."
-                if let connected { central?.cancelPeripheralConnection(connected) }
-                return
-            }
+        case ProbeProtocol.historyCharacteristic:
+            guard let packet = ProbeProtocol.HistoryPacket(data) else { return }
 
-            let serial = pairedSerial ?? peripheral.name ?? "?"
-            historyBuffer += Self.decodeHistory(
-                data,
-                serial: serial,
-                baseSequence: historyBuffer.count
-            )
-            pairingStatus = "Récupération de l'historique… \(historyBuffer.count)"
+            guard !packet.isTerminator else { return completeHistory() }
+
+            session.records += packet.records
+            session.lastIndex = Int(packet.startIndex) + packet.records.count - 1
+            syncStatus = "Récupération… \(session.records.count)"
 
         default:
             break
+        }
+    }
+
+    /// Range les relevés, puis seulement ensuite acquitte.
+    ///
+    /// L'ordre est tout : l'acquittement efface les relevés dans la sonde.
+    /// Acquitter avant d'avoir écrit, c'est les perdre à la moindre erreur.
+    private func completeHistory() {
+        guard let session, let state = session.state else { return }
+
+        let readings: [ProbeReadingData] = session.records.map { record in
+            ProbeReadingData(
+                serial: session.serial,
+                measuredAt: ProbeProtocol.date(ofTicks: record.ticks, currentTicks: state.ticks),
+                value: record.celsius ?? 0,
+                quality: record.celsius == nil ? .failure
+                       : (record.flags.contains(.sensorDown) ? .suspect : .ok),
+                batteryPercent: Int(record.batteryPercent)
+            )
+        }
+
+        onHistory?(session.serial, readings)
+
+        if session.lastIndex >= 0, let command = session.command {
+            session.peripheral.writeValue(
+                ProbeProtocol.Command.acknowledge(upTo: UInt16(session.lastIndex)).data,
+                for: command, type: .withResponse
+            )
+        }
+
+        lastSync[session.serial] = .now
+
+        var message = "\(readings.count) relevés récupérés."
+        if state.flags.contains(.bufferOverflowed) {
+            // Le tampon a débordé : il manque des mesures, et c'est un trou
+            // dans le registre. Le taire serait la pire des options.
+            message += " Attention : la mémoire de la sonde avait débordé, "
+                     + "des relevés plus anciens sont perdus."
+        }
+        finish(message)
+    }
+
+    private func applySettings(
+        _ settings: ProbeSettings,
+        state: ProbeProtocol.State,
+        to peripheral: CBPeripheral,
+        _ command: CBCharacteristic
+    ) {
+        func send(_ c: ProbeProtocol.Command) {
+            peripheral.writeValue(c.data, for: command, type: .withResponse)
+        }
+
+        // L'heure sert aux traces de la sonde, pas à dater les relevés :
+        // ceux-ci sont datés par leur âge, à l'abri de toute dérive.
+        send(.setClock(.now))
+
+        if let minutes = settings.intervalMinutes, minutes != Int(state.intervalMinutes) {
+            send(.setInterval(minutes: UInt8(clamping: minutes)))
+        }
+
+        if let offset = settings.calibrationOffset {
+            let centi = Int16(clamping: Int((offset * 100).rounded()))
+            if centi != state.offsetCentidegrees { send(.setOffset(centidegrees: centi)) }
+        }
+
+        if let range = settings.range {
+            send(.setThresholds(
+                min: Int16(clamping: Int((range.lowerBound * 100).rounded())),
+                max: Int16(clamping: Int((range.upperBound * 100).rounded()))
+            ))
+        }
+
+        if let name = settings.locationName, !name.isEmpty {
+            send(.setLocation(name))
         }
     }
 
@@ -560,10 +524,6 @@ extension ProbeBluetooth: CBPeripheralDelegate {
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        if let error {
-            pairingStatus = "Réglages refusés : \(error.localizedDescription)"
-        } else {
-            pairingStatus = "Réglages enregistrés. Récupération de l'historique…"
-        }
+        if let error { syncStatus = "Refusé : \(error.localizedDescription)" }
     }
 }
