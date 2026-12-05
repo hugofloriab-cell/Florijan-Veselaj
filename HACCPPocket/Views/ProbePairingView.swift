@@ -243,6 +243,14 @@ struct ProbePairingView: View {
                 }
             }
 
+            if !bluetooth.advertisesWithoutService.isEmpty {
+                Text("Cette sonde ne publie pas son identifiant de service dans son "
+                     + "annonce. Elle fonctionnera application ouverte, mais pas en "
+                     + "arrière-plan : iOS n'autorise alors qu'un scan filtré.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
             ForEach(bluetooth.discovered) { probe in
                 Button {
                     selected = probe

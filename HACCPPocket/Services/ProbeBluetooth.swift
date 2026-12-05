@@ -137,6 +137,10 @@ final class ProbeBluetooth: NSObject {
     @ObservationIgnored private var session: SyncSession?
     @ObservationIgnored private var lastSync: [String: Date] = [:]
 
+    /// Sondes vues pendant l'appairage dont l'annonce ne portait pas l'UUID
+    /// de service. Elles marcheront au premier plan, jamais en arrière-plan.
+    private(set) var advertisesWithoutService: Set<String> = []
+
     /// Une session de récupération en cours.
     private final class SyncSession {
         let peripheral: CBPeripheral
@@ -198,8 +202,18 @@ final class ProbeBluetooth: NSObject {
             return
         }
 
+        // Appairage : on ne filtre PAS.
+        //
+        // Un scan filtré ne rend que les appareils dont l'annonce porte
+        // l'UUID de service. C'est obligatoire en arrière-plan — iOS n'en
+        // accepte pas d'autre — mais c'est fragile : il suffit que le paquet
+        // d'annonce soit plein, ou que l'UUID voyage dans la réponse au scan,
+        // pour que la sonde reste invisible alors qu'elle émet.
+        //
+        // Au premier plan, rien n'oblige à ce filtre. On écoute donc tout et
+        // on trie nous-mêmes, sur l'UUID quand il est là, sur le nom sinon.
         central.scanForPeripherals(
-            withServices: [ProbeProtocol.service],
+            withServices: isPairingScan ? nil : [ProbeProtocol.service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
     }
@@ -309,6 +323,20 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
             .flatMap { ProbeProtocol.Broadcast(manufacturerData: $0) }
 
         if isPairingScan {
+            let advertised = (advertisementData[CBAdvertisementDataServiceUUIDsKey]
+                as? [CBUUID]) ?? []
+            let carriesService = advertised.contains(ProbeProtocol.service)
+
+            // Le nom suffit à reconnaître une sonde : le micrologiciel le
+            // compose en « HACCP- » suivi des deux derniers octets de son
+            // adresse Bluetooth.
+            guard carriesService || serial.hasPrefix("HACCP-") else { return }
+
+            // Une sonde trouvée au nom seul est une sonde que la collecte en
+            // arrière-plan ne verra jamais, faute d'UUID dans son annonce.
+            // Mieux vaut le dire que de laisser découvrir le trou plus tard.
+            if !carriesService { advertisesWithoutService.insert(serial) }
+
             let entry = DiscoveredProbe(
                 id: peripheral.identifier,
                 name: serial,
