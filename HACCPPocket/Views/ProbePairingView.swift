@@ -228,10 +228,18 @@ struct ProbePairingView: View {
     @ViewBuilder
     private var discoverySection: some View {
         Section("Sondes détectées") {
-            if bluetooth.discovered.isEmpty {
+            if let message = bluetooth.availability.message {
+                // Dire pourquoi la liste est vide vaut mieux que la laisser
+                // tourner indéfiniment : sans ça, on ne sait pas distinguer
+                // « rien à portée » de « la radio est éteinte ».
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if bluetooth.discovered.isEmpty {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Recherche…").foregroundStyle(.secondary)
+                    Text(bluetooth.isPairingScan ? "Recherche…" : "Démarrage de la radio…")
+                        .foregroundStyle(.secondary)
                 }
             }
 

@@ -103,7 +103,18 @@ final class ProbeBluetooth: NSObject {
     }
 
     private(set) var availability: Availability = .starting
+
+    /// Ce qu'on VEUT écouter, indépendamment de ce que la radio sait faire à
+    /// cet instant.
+    ///
+    /// La distinction n'est pas cosmétique : un `CBCentralManager` naît en
+    /// `.unknown` et ne passe `.poweredOn` qu'une fraction de seconde plus
+    /// tard. Un `start()` suivi d'un `startCollecting()` dans le même tour de
+    /// boucle trouve donc toujours la radio éteinte. Si l'intention n'est pas
+    /// mémorisée à ce moment-là, le relais branché sur le changement d'état
+    /// ne sait pas qu'il devait repartir, et plus rien ne scanne jamais.
     private(set) var isCollecting = false
+    private(set) var isPairingScan = false
     private(set) var discovered: [DiscoveredProbe] = []
     private(set) var syncStatus: String?
     private(set) var syncingSerial: String?
@@ -125,7 +136,6 @@ final class ProbeBluetooth: NSObject {
     @ObservationIgnored private var central: CBCentralManager?
     @ObservationIgnored private var session: SyncSession?
     @ObservationIgnored private var lastSync: [String: Date] = [:]
-    @ObservationIgnored private var isPairingScan = false
 
     /// Une session de récupération en cours.
     private final class SyncSession {
@@ -165,18 +175,33 @@ final class ProbeBluetooth: NSObject {
     // MARK: - Écoute
 
     func startCollecting() {
-        guard let central, central.state == .poweredOn else { return }
-        isPairingScan = false
         isCollecting = true
-        central.scanForPeripherals(
-            withServices: [ProbeProtocol.service],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-        )
+        applyScan()
     }
 
     func stopCollecting() {
         isCollecting = false
-        central?.stopScan()
+        applyScan()
+    }
+
+    /// Met le scan en accord avec l'intention, si la radio le permet.
+    ///
+    /// Un seul endroit décide : appelé au démarrage, à chaque changement
+    /// d'état de la radio, et à chaque fois qu'on veut écouter ou arrêter.
+    /// Tant que la radio n'est pas prête, la fonction ne fait rien — et
+    /// `centralManagerDidUpdateState` la rappellera.
+    private func applyScan() {
+        guard let central, central.state == .poweredOn else { return }
+
+        guard isPairingScan || isCollecting else {
+            central.stopScan()
+            return
+        }
+
+        central.scanForPeripherals(
+            withServices: [ProbeProtocol.service],
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
     }
 
     // MARK: - Appairage
@@ -189,20 +214,16 @@ final class ProbeBluetooth: NSObject {
     /// non parce que c'est obligatoire, mais pour ne pas le faire attendre
     /// le prochain réveil.
     func startPairingScan() {
-        guard let central, central.state == .poweredOn else { return }
         discovered.removeAll()
-        syncStatus = "Recherche…"
+        syncStatus = nil
         isPairingScan = true
-        central.scanForPeripherals(
-            withServices: [ProbeProtocol.service],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-        )
+        applyScan()
     }
 
     func stopPairingScan() {
         isPairingScan = false
         syncStatus = nil
-        if isCollecting { startCollecting() } else { central?.stopScan() }
+        applyScan()
     }
 
     /// Se connecte, applique les réglages, récupère l'historique, acquitte.
@@ -265,7 +286,7 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         switch central.state {
         case .poweredOn:
             availability = .ready
-            if isCollecting { startCollecting() }
+            applyScan()
         case .unauthorized: availability = .unauthorized
         case .poweredOff:   availability = .off
         default:            availability = .starting
@@ -356,7 +377,7 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         if session != nil { syncStatus = "Interrompu, la sonde a tout gardé." }
         session = nil
         syncingSerial = nil
-        if isCollecting { startCollecting() }
+        applyScan()
     }
 }
 
