@@ -21,6 +21,14 @@ struct TemperatureListView: View {
     @State private var showsArchived = false
     @State private var showsPaywall = false
 
+    /// Le lien avec les sondes sans fil.
+    ///
+    /// Porté par cet écran et non par l'application entière : la collecte
+    /// s'arrête quand on quitte l'onglet, ce qui est le comportement voulu
+    /// tant que le mode d'arrière-plan n'est pas activé dans le projet. Le
+    /// jour où il le sera, cet objet remontera au niveau de l'app.
+    @State private var probeBluetooth = ProbeBluetooth()
+
     private var visibleEquipments: [Equipment] {
         equipments.filter { showsArchived || $0.isActive }
     }
@@ -29,6 +37,8 @@ struct TemperatureListView: View {
         NavigationStack {
             List {
                 Section { ProtocolLink(procedure: .temperatureReading) }
+
+                ProbePanel(bluetooth: probeBluetooth)
 
                 ForEach(visibleEquipments) { equipment in
                     VStack(alignment: .leading, spacing: 8) {
@@ -80,6 +90,24 @@ struct TemperatureListView: View {
                 }
             }
             .navigationTitle("Températures")
+            .task {
+                // Une seule fois : `.task` ne repart qu'au retour sur l'écran,
+                // et `start()` comme les abonnements sont idempotents.
+                let recorder = ProbeRecorder(context: modelContext)
+
+                probeBluetooth.onReading = { recorder.record($0) }
+                probeBluetooth.onHistory = { recorder.recordHistory($0) }
+
+                probeBluetooth.start()
+                probeBluetooth.startCollecting()
+
+                // Les deux relevés du jour, écrits même si personne n'a
+                // ouvert l'application avant midi.
+                recorder.writeDailySummaries()
+                recorder.purgeOldSamples()
+
+                await NotificationService.shared.requestAuthorizationIfNeeded()
+            }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
