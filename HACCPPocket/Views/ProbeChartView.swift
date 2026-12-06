@@ -75,6 +75,8 @@ struct ProbeChartCard: View {
 
     var body: some View {
         VStack(spacing: 12) {
+            ProbeStatusStrip(probe: probe)
+
             ProbeChartSummary(samples: samples, range: probe.equipment?.acceptedRange)
 
             ProbeChartCanvas(
@@ -109,6 +111,70 @@ struct ProbeChartCard: View {
     }
 }
 
+/// L'état de la sonde elle-même : est-elle joignable, et tiendra-t-elle ?
+///
+/// Deux informations qui ne concernent pas la température mais décident de
+/// sa valeur. Une courbe magnifique issue d'une sonde muette depuis trois
+/// jours ne prouve rien, et une pile à 8 % annonce un trou dans le registre
+/// la semaine prochaine. Elles se lisent donc avec la courbe, pas ailleurs.
+struct ProbeStatusStrip: View {
+
+    let probe: TemperatureProbe
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Label {
+                Text(signalLabel)
+            } icon: {
+                Image(systemName: probe.isSilent
+                      ? "dot.radiowaves.left.and.right"
+                      : "dot.radiowaves.forward")
+            }
+            .foregroundStyle(probe.isSilent ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+
+            Spacer()
+
+            if probe.batteryPercent >= 0 {
+                Label {
+                    Text("\(probe.batteryPercent) %").monospacedDigit()
+                } icon: {
+                    Image(systemName: batterySymbol)
+                }
+                .foregroundStyle(probe.isBatteryLow
+                                 ? AnyShapeStyle(.red)
+                                 : AnyShapeStyle(.secondary))
+            }
+        }
+        .font(.caption.weight(.medium))
+        .labelStyle(.titleAndIcon)
+    }
+
+    private var signalLabel: String {
+        guard let seen = probe.lastSeenAt else { return "Jamais vue" }
+        if probe.isSilent { return "Muette depuis \(Self.elapsed(seen))" }
+        return "Vue \(Self.elapsed(seen))"
+    }
+
+    /// Les paliers d'icône d'Apple : 0, 25, 50, 75, 100. Choisir le plus
+    /// proche évite d'annoncer une pile pleine à 60 %.
+    private var batterySymbol: String {
+        switch probe.batteryPercent {
+        case ..<13:  "battery.0percent"
+        case ..<38:  "battery.25percent"
+        case ..<63:  "battery.50percent"
+        case ..<88:  "battery.75percent"
+        default:     "battery.100percent"
+        }
+    }
+
+    private static func elapsed(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "fr_FR")
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: .now)
+    }
+}
+
 // MARK: - Le plein écran
 
 struct ProbeChartDetail: View {
@@ -138,7 +204,11 @@ struct ProbeChartDetail: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
-                .padding(.bottom, 12)
+                .padding(.bottom, 10)
+
+                ProbeStatusStrip(probe: probe)
+                    .padding(.horizontal)
+                    .padding(.bottom, 10)
 
                 // Le relevé pointé prend la place du résumé : sur un écran de
                 // téléphone, afficher les deux obligerait à rétrécir la courbe,
