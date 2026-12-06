@@ -88,6 +88,14 @@ final class TemperatureProbe {
     /// Valeur la plus défavorable atteinte pendant l'écart en cours.
     var excursionWorstValue: Double = 0
 
+    /// Fin de l'écart, `nil` tant qu'il dure.
+    ///
+    /// Sans cette date, une alerte continue d'annoncer « hors plage depuis
+    /// N minutes » longtemps après le retour à la normale, le compteur
+    /// grossissant à chaque seconde. Une alerte qui se trompe de temps est
+    /// pire qu'une alerte absente : elle apprend à ne plus la croire.
+    var excursionEndedAt: Date?
+
     /// Date à laquelle l'alerte a été confirmée et signalée. `nil` tant que
     /// l'écart est plus court que le délai de tolérance de l'enceinte.
     var alertRaisedAt: Date?
@@ -165,10 +173,32 @@ extension TemperatureProbe {
         alertRaisedAt != nil && alertAcknowledgedAt == nil
     }
 
-    /// Depuis combien de temps dure l'écart en cours.
+    /// Durée de l'écart : jusqu'à maintenant s'il dure, jusqu'à sa fin sinon.
     var excursionDuration: TimeInterval? {
         guard let excursionStartedAt else { return nil }
-        return Date.now.timeIntervalSince(excursionStartedAt)
+        return (excursionEndedAt ?? .now).timeIntervalSince(excursionStartedAt)
+    }
+
+    /// Vrai tant que la dernière mesure connue est hors plage.
+    var isExcursionOngoing: Bool {
+        excursionStartedAt != nil && excursionEndedAt == nil
+    }
+
+    /// Ce qu'on écrit dans la bannière, au bon temps.
+    var excursionSummary: String? {
+        guard let started = excursionStartedAt,
+              let duration = excursionDuration
+        else { return nil }
+
+        let minutes = Int(duration / 60)
+        let worst = AppFormatters.temperature(excursionWorstValue)
+
+        if let ended = excursionEndedAt {
+            return "\(worst) pendant \(minutes) min, terminé à "
+                 + ended.formatted(date: .omitted, time: .shortened)
+        }
+        return "\(worst) depuis \(started.formatted(date: .omitted, time: .shortened)), "
+             + "soit \(minutes) min"
     }
 
     /// La vérification annuelle contre un thermomètre étalonné.
@@ -179,9 +209,8 @@ extension TemperatureProbe {
 
     /// Ce qu'il faut dire à l'utilisateur, ou `nil` si tout va bien.
     var warning: String? {
-        if hasUnacknowledgedAlert, let since = excursionStartedAt {
-            let duree = Int(Date.now.timeIntervalSince(since) / 60)
-            return "Hors plage depuis \(duree) min — \(AppFormatters.temperature(excursionWorstValue))"
+        if hasUnacknowledgedAlert, let summary = excursionSummary {
+            return (isExcursionOngoing ? "Hors plage : " : "Écart à valider : ") + summary
         }
         if hasUnacknowledgedHumidityAlert, let since = humidityExcursionStartedAt {
             let duree = Int(Date.now.timeIntervalSince(since) / 60)

@@ -14,6 +14,7 @@ struct TemperatureListView: View {
     @Environment(SubscriptionManager.self) private var subscription
 
     @Query(sort: \Equipment.sortIndex) private var equipments: [Equipment]
+    @Query private var probes: [TemperatureProbe]
 
     @State private var entryTarget: PendingReading?
     @State private var editedEquipment: Equipment?
@@ -31,6 +32,11 @@ struct TemperatureListView: View {
 
     private var visibleEquipments: [Equipment] {
         equipments.filter { showsArchived || $0.isActive }
+    }
+
+    /// La sonde qui surveille cette enceinte, s'il y en a une.
+    private func probe(for equipment: Equipment) -> TemperatureProbe? {
+        probes.first { $0.equipment?.persistentModelID == equipment.persistentModelID }
     }
 
     var body: some View {
@@ -175,7 +181,24 @@ struct TemperatureListView: View {
 
             Spacer(minLength: 8)
 
-            if let reading = equipment.latestReading {
+            // Avec une sonde, c'est SA valeur qui s'affiche, pas le dernier
+            // relevé du registre.
+            //
+            // Les deux sont justes et veulent dire deux choses différentes —
+            // le registre garde l'écart de 14 h, la sonde dit qu'il est
+            // 3 °C maintenant. Mais deux lignes portant le même nom et deux
+            // chiffres éloignés, personne ne devine laquelle croire.
+            if let probe = probe(for: equipment), !probe.isSilent {
+                VStack(alignment: .trailing, spacing: 2) {
+                    TemperatureLabel(
+                        value: probe.lastValue,
+                        isCompliant: equipment.isWithinRange(probe.lastValue)
+                    )
+                    Label("sonde", systemImage: "dot.radiowaves.forward")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            } else if let reading = equipment.latestReading {
                 VStack(alignment: .trailing, spacing: 2) {
                     TemperatureLabel(value: reading.value, isCompliant: reading.isCompliant)
                     Text(AppFormatters.relativeDay(reading.recordedAt))

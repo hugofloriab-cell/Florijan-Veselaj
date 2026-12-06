@@ -101,14 +101,21 @@ private struct ProbeAlertBanner: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
+                Image(systemName: probe.isExcursionOngoing
+                      ? "exclamationmark.triangle.fill"
+                      : "checkmark.circle.fill")
+                    .foregroundStyle(probe.isExcursionOngoing
+                                     ? AnyShapeStyle(.red)
+                                     : AnyShapeStyle(.orange))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(probe.label) hors plage")
+                    // Le titre dit le temps qu'il fait, pas celui qu'il
+                    // faisait : un écart terminé ne s'annonce pas au présent.
+                    Text(probe.isExcursionOngoing
+                         ? "\(probe.label) hors plage"
+                         : "\(probe.label) : écart à valider")
                         .font(.subheadline.weight(.semibold))
-                    if let started = probe.excursionStartedAt {
-                        Text("\(AppFormatters.temperature(probe.excursionWorstValue)) "
-                             + "depuis \(started.formatted(date: .omitted, time: .shortened))")
+                    if let summary = probe.excursionSummary {
+                        Text(summary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -126,7 +133,7 @@ private struct ProbeAlertBanner: View {
                 ProbeAlerting(context: modelContext).acknowledge(probe)
             }
             .buttonStyle(.borderedProminent)
-            .tint(.red)
+            .tint(probe.isExcursionOngoing ? .red : .orange)
             .controlSize(.small)
         }
         .padding(.vertical, 4)

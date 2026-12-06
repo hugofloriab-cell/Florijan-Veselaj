@@ -101,21 +101,23 @@ struct ProbeAlerting {
             .sorted { $0.measuredAt < $1.measuredAt }
         guard !samples.isEmpty else { return }
 
-        let longest = Self.longestExcursion(
-            samples.map { (date: $0.measuredAt, value: $0.value) },
-            range
-        )
+        // L'épisode est une chose, l'instant présent en est une autre : il
+        // faut les deux. Sans le second, une alerte levée ce matin continue
+        // d'annoncer « hors plage depuis N minutes » tout l'après-midi.
+        let stillOut = samples.last.map { !range.contains($0.value) } ?? false
 
-        // Rien d'anormal, et la dernière mesure est dans la plage : l'écart
-        // en cours, s'il y en avait un, est terminé.
-        let backInRange = samples.last.map { range.contains($0.value) } ?? false
-
-        guard let episode = longest,
+        guard let episode = Self.longestExcursion(
+                  samples.map { (date: $0.measuredAt, value: $0.value) },
+                  range
+              ),
               episode.end.timeIntervalSince(episode.start) / 60
                   >= Double(probe.alertDelayMinutes)
         else {
-            if backInRange, !probe.hasUnacknowledgedAlert {
+            // Aucun écart assez long dans la fenêtre : on solde, sauf si une
+            // alerte attend encore d'être vue par quelqu'un.
+            if !stillOut, !probe.hasUnacknowledgedAlert {
                 probe.excursionStartedAt = nil
+                probe.excursionEndedAt = nil
                 probe.excursionWorstValue = 0
                 probe.alertRaisedAt = nil
                 probe.alertAcknowledgedAt = nil
@@ -123,24 +125,29 @@ struct ProbeAlerting {
             return
         }
 
-        let minutes = episode.end.timeIntervalSince(episode.start) / 60
-
-        // Déjà signalé : ne pas réveiller deux fois pour le même épisode.
-        if let raised = probe.alertRaisedAt, raised >= episode.start { return }
-
+        // L'épisode retenu, à jour — y compris sa fin, qui peut tomber
+        // alors qu'il avait déjà été signalé.
         probe.excursionStartedAt = episode.start
         probe.excursionWorstValue = episode.worst
+        probe.excursionEndedAt = stillOut ? nil : episode.end
+
+        // Déjà signalé : on a mis la fin à jour, on ne prévient pas deux fois.
+        if let raised = probe.alertRaisedAt, raised >= episode.start { return }
+
         probe.alertRaisedAt = episode.end
         probe.alertAcknowledgedAt = nil
 
+        let minutes = Int(episode.end.timeIntervalSince(episode.start) / 60)
         let worstLabel = AppFormatters.temperature(episode.worst)
         let quand = episode.start.formatted(date: .omitted, time: .shortened)
 
+        guard Date.now.timeIntervalSince(episode.end) < Self.staleAfter else { return }
+
         Self.notify(
-            identifier: "haccp.probe.backfill.\(probe.serial)",
-            title: "\(probe.label) : écart détecté",
-            body: "\(worstLabel) pendant \(Int(minutes)) min à partir de \(quand). "
-                + "Relevé récupéré après coup — à vérifier au registre.",
+            identifier: "haccp.probe.alert.\(probe.serial)",
+            title: "\(probe.label) : écart de température",
+            body: "\(worstLabel) pendant \(minutes) min à partir de \(quand)."
+                + (stillOut ? " Toujours hors plage." : " Revenu dans la plage."),
             isCritical: true
         )
     }
@@ -219,6 +226,7 @@ struct ProbeAlerting {
         probe.alertAcknowledgedAt = .now
         probe.alertRaisedAt = nil
         probe.excursionStartedAt = nil
+        probe.excursionEndedAt = nil
         probe.excursionWorstValue = 0
         UNUserNotificationCenter.current().removeDeliveredNotifications(
             withIdentifiers: ["haccp.probe.alert.\(probe.serial)",
