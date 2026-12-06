@@ -350,6 +350,7 @@ struct ProbePairingView: View {
             intervalMinutes: intervalMinutes,
             calibrationOffset: nil,
             range: destination.type.supportsThresholdAlerts ? destination.acceptedRange : nil,
+            humidityRange: destination.acceptedHumidityRange,
             locationName: destination.name
         ))
     }
@@ -387,6 +388,14 @@ struct ProbeDetailView: View {
                          ? "Pas de surveillance"
                          : (probe.equipment?.formattedRange ?? "—"))
                         .foregroundStyle(.secondary)
+                }
+                if probe.hasHumiditySensor {
+                    LabeledContent("Humidité surveillée") {
+                        Text(probe.equipment?.acceptedHumidityRange.map {
+                            String(format: "%.0f à %.0f %%", $0.lowerBound, $0.upperBound)
+                        } ?? "Pas de surveillance")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 LabeledContent("Batterie") {
                     Text(probe.batteryPercent < 0 ? "—" : "\(probe.batteryPercent) %")
@@ -434,6 +443,7 @@ struct ProbeDetailView: View {
                         intervalMinutes: probe.intervalMinutes,
                         calibrationOffset: probe.calibrationOffset,
                         range: probe.monitoredRange,
+                        humidityRange: probe.equipment?.acceptedHumidityRange,
                         locationName: probe.equipment?.name
                     )
                 )

@@ -91,6 +91,12 @@ enum CorrectiveActionGuide {
             return freezerTree
         case .hotHolding:
             return hotHoldingTree
+        case .proofingChamber, .dryStorage:
+            // Ni froid ni chaud : une étuve ou une réserve qui dérive relève
+            // de la fabrication, pas de la chaîne du froid. L'arbre du froid
+            // positif reste le moins trompeur des trois — il fait vérifier
+            // le matériel et la marchandise, ce qui s'applique ici aussi.
+            return coldStorageTree(tooCold: measured < equipment.acceptedRange.lowerBound)
         case .positiveCold, .coldRoom, .displayCase, .blastChiller:
             return coldStorageTree(tooCold: measured < equipment.acceptedRange.lowerBound)
         }

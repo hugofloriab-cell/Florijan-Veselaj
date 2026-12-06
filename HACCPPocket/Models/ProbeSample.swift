@@ -39,6 +39,13 @@ final class ProbeSample {
 
     var value: Double = 0
 
+    /// Humidité relative en pour-cent, `nil` quand la sonde n'en mesure pas.
+    ///
+    /// Optionnelle et non « zéro par défaut » : une sonde sans hygromètre et
+    /// une étuve à 0 % ne se ressemblent pas, et tracer la seconde à la
+    /// place de la première inventerait une mesure.
+    var humidity: Double?
+
     var qualityRawValue: Int = 0
 
     /// Vrai pour toute mesure venue de l'historique de la sonde — c'est-à-dire
@@ -54,12 +61,14 @@ final class ProbeSample {
     init(
         measuredAt: Date,
         value: Double,
+        humidity: Double? = nil,
         quality: SampleQuality,
         isBackfilled: Bool,
         probe: TemperatureProbe?
     ) {
         self.measuredAt = measuredAt
         self.value = value
+        self.humidity = humidity
         self.qualityRawValue = quality.rawValue
         self.isBackfilled = isBackfilled
         self.probe = probe

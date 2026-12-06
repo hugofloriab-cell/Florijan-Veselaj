@@ -18,6 +18,8 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
     case displayCase    // Vitrine réfrigérée
     case blastChiller   // Cellule de refroidissement rapide
     case hotHolding     // Maintien au chaud (bain-marie, étuve)
+    case proofingChamber // Étuve de pousse (boulangerie)
+    case dryStorage      // Réserve sèche
 
     var id: String { rawValue }
 
@@ -29,6 +31,8 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .displayCase:   "Vitrine réfrigérée"
         case .blastChiller:  "Cellule de refroidissement"
         case .hotHolding:    "Maintien au chaud"
+        case .proofingChamber: "Étuve de pousse"
+        case .dryStorage:      "Réserve sèche"
         }
     }
 
@@ -40,6 +44,8 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .displayCase:   "rectangle.split.3x1"
         case .blastChiller:  "wind.snow"
         case .hotHolding:    "flame"
+        case .proofingChamber: "cloud.sun"
+        case .dryStorage:      "shippingbox"
         }
     }
 
@@ -53,6 +59,27 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .displayCase:   0...4
         case .blastChiller:  (-20)...10
         case .hotHolding:    63...90
+        case .proofingChamber: 25...30
+        case .dryStorage:      10...20
+        }
+    }
+
+    /// Plage d'humidité relative recommandée, en pour-cent. `nil` quand
+    /// l'hygrométrie n'a pas de sens pour ce type d'enceinte.
+    ///
+    /// Les valeurs viennent des usages du métier, pas d'un texte : aucune
+    /// réglementation n'impose d'humidité. Une pousse se mène autour de
+    /// 80 % — en dessous la pâte croûte, au-dessus elle colle — et une
+    /// réserve sèche se tient sous 65 %, seuil au-delà duquel les farines
+    /// moisissent et les cartons s'affaissent.
+    ///
+    /// Rien pour le froid : l'air y est à plus de 90 % en permanence, et le
+    /// mesurer n'apprendrait rien sur les denrées.
+    var recommendedHumidity: ClosedRange<Double>? {
+        switch self {
+        case .proofingChamber: 75...85
+        case .dryStorage:      40...65
+        default:               nil
         }
     }
 
@@ -86,6 +113,9 @@ enum EquipmentType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .negativeCold:  45   // les cycles de dégivrage sont plus longs
         case .hotHolding:    15   // la zone de danger ne pardonne pas
         case .blastChiller:  0    // hors plage par construction : pas d'alerte
+        case .proofingChamber: 10 // une pousse dure une heure : rien à laisser passer
+        case .dryStorage:    120  // une réserve dérive lentement, et les
+                                  // portes y restent ouvertes
         }
     }
 
@@ -123,6 +153,11 @@ final class Equipment {
     var minTemperature: Double = 0
     var maxTemperature: Double = 0
 
+    /// Seuils d'humidité relative, en pour-cent. Inactifs tant que les deux
+    /// valent zéro — c'est le cas de toutes les enceintes froides.
+    var minHumidity: Double = 0
+    var maxHumidity: Double = 0
+
     /// Ordre d'affichage dans la liste des relevés.
     var sortIndex: Int = 0
 
@@ -150,6 +185,8 @@ final class Equipment {
         self.location = location
         self.minTemperature = minTemperature ?? type.recommendedRange.lowerBound
         self.maxTemperature = maxTemperature ?? type.recommendedRange.upperBound
+        self.minHumidity = type.recommendedHumidity?.lowerBound ?? 0
+        self.maxHumidity = type.recommendedHumidity?.upperBound ?? 0
         self.sortIndex = sortIndex
         self.isActive = isActive
         self.createdAt = createdAt
@@ -171,6 +208,16 @@ extension Equipment {
         let upper = Swift.max(minTemperature, maxTemperature)
         return lower...upper
     }
+
+    /// La plage d'humidité surveillée, ou `nil` si elle ne l'est pas.
+    var acceptedHumidityRange: ClosedRange<Double>? {
+        let lower = Swift.min(minHumidity, maxHumidity)
+        let upper = Swift.max(minHumidity, maxHumidity)
+        guard upper > lower else { return nil }
+        return lower...upper
+    }
+
+    var monitorsHumidity: Bool { acceptedHumidityRange != nil }
 
     func isWithinRange(_ value: Double) -> Bool {
         acceptedRange.contains(value)

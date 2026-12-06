@@ -58,6 +58,8 @@ struct ProbeRecorder {
         probe.lastSeenAt = status.seenAt
         probe.batteryPercent = Int(status.batteryPercent)
         if let celsius = status.celsius { probe.lastValue = celsius }
+        if status.carriesHumidity { probe.hasHumiditySensor = true }
+        if let humidity = status.humidity { probe.lastHumidity = humidity }
     }
 
     // MARK: - L'historique : ce qui fait foi
@@ -81,11 +83,13 @@ struct ProbeRecorder {
             let sample = ProbeSample(
                 measuredAt: reading.measuredAt,
                 value: reading.value,
+                humidity: reading.humidity,
                 quality: reading.quality,
                 isBackfilled: true,
                 probe: probe
             )
             context.insert(sample)
+            if reading.humidity != nil { probe.hasHumiditySensor = true }
 
             if reading.quality != .failure {
                 promoteIfOutOfRange(sample, probe: probe)
@@ -96,18 +100,27 @@ struct ProbeRecorder {
             probe.lastSeenAt = .now
             probe.batteryPercent = last.batteryPercent
             if last.quality != .failure { probe.lastValue = last.value }
+            if let humidity = last.humidity { probe.lastHumidity = humidity }
         }
 
         // Écrit avant que l'appelant n'acquitte : l'acquittement efface les
         // relevés dans la sonde, il ne doit porter que sur du déjà rangé.
         try? context.save()
 
-        ProbeAlerting(context: context).reviewBackfill(probe: probe)
+        let alerting = ProbeAlerting(context: context)
+        alerting.reviewBackfill(probe: probe)
+        alerting.reviewHumidity(probe: probe)
     }
 
     // MARK: - Du brut vers le registre
 
-    /// Une sortie de plage entre au registre tout de suite.
+    /// Une sortie de plage **de température** entre au registre tout de suite.
+    ///
+    /// L'humidité, elle, n'y entre jamais. Aucun texte ne l'impose — le
+    /// règlement 852/2004 et l'arrêté du 21 décembre 2009 portent sur les
+    /// températures — et l'y verser allongerait le registre sans le rendre
+    /// plus solide. Elle a ses courbes et ses alertes, à côté.
+    ///
     ///
     /// Pas à la fin de la journée : une chambre froide qui monte à 10 °C à
     /// 14 h doit apparaître à 14 h, avec sa case « action corrective » vide

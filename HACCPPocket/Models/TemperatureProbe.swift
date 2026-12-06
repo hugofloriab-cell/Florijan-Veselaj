@@ -56,6 +56,13 @@ final class TemperatureProbe {
 
     var batteryPercent: Int = -1       // -1 : inconnue
 
+    /// Dernière humidité reçue. `nil` tant qu'aucune sonde v2 n'a parlé.
+    var lastHumidity: Double?
+
+    /// Vrai dès qu'une trame a porté une humidité : c'est ainsi qu'on sait
+    /// qu'un hygromètre est présent, et non par un réglage à cocher.
+    var hasHumiditySensor: Bool = false
+
     /// Minutes entre deux mesures, tel que réglé dans la sonde.
     var intervalMinutes: Int = 5
 
@@ -89,6 +96,15 @@ final class TemperatureProbe {
     /// qu'elle est `nil`, la bannière reste à l'écran : une alerte sanitaire
     /// ne doit pas pouvoir disparaître toute seule.
     var alertAcknowledgedAt: Date?
+
+    /// L'écart d'humidité en cours, suivi à part.
+    ///
+    /// Séparé de l'écart de température parce qu'une étuve peut parfaitement
+    /// tenir ses 28 °C en ayant perdu sa vapeur — et c'est exactement le cas
+    /// qu'il faut voir. Les mélanger masquerait l'un derrière l'autre.
+    var humidityExcursionStartedAt: Date?
+    var humidityAlertRaisedAt: Date?
+    var humidityAlertAcknowledgedAt: Date?
 
     var equipment: Equipment?
 
@@ -133,6 +149,17 @@ extension TemperatureProbe {
         equipment?.type.alertDelayMinutes ?? 30
     }
 
+    /// La plage d'humidité surveillée, héritée de l'enceinte comme pour la
+    /// température, et seulement si la sonde sait la mesurer.
+    var monitoredHumidityRange: ClosedRange<Double>? {
+        guard hasHumiditySensor else { return nil }
+        return equipment?.acceptedHumidityRange
+    }
+
+    var hasUnacknowledgedHumidityAlert: Bool {
+        humidityAlertRaisedAt != nil && humidityAlertAcknowledgedAt == nil
+    }
+
     /// Une alerte confirmée et pas encore vue par quelqu'un.
     var hasUnacknowledgedAlert: Bool {
         alertRaisedAt != nil && alertAcknowledgedAt == nil
@@ -155,6 +182,10 @@ extension TemperatureProbe {
         if hasUnacknowledgedAlert, let since = excursionStartedAt {
             let duree = Int(Date.now.timeIntervalSince(since) / 60)
             return "Hors plage depuis \(duree) min — \(AppFormatters.temperature(excursionWorstValue))"
+        }
+        if hasUnacknowledgedHumidityAlert, let since = humidityExcursionStartedAt {
+            let duree = Int(Date.now.timeIntervalSince(since) / 60)
+            return "Humidité hors plage depuis \(duree) min"
         }
         if isSilent {
             return "Plus de signal depuis \(lastSeenAt.map(Self.elapsed) ?? "l'installation")."

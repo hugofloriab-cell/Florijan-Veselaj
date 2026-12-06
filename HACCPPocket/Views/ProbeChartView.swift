@@ -86,7 +86,17 @@ struct ProbeChartCard: View {
                 selection: .constant(nil),
                 showsPoints: false
             )
-            .frame(height: 180)
+            .frame(height: probe.hasHumiditySensor ? 140 : 180)
+
+            if probe.hasHumiditySensor {
+                ProbeHumidityCanvas(
+                    samples: samples,
+                    range: probe.equipment?.acceptedHumidityRange,
+                    window: .day,
+                    selection: .constant(nil)
+                )
+                .frame(height: 64)
+            }
 
             if !samples.isEmpty {
                 Label("Toucher pour agrandir", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -215,7 +225,11 @@ struct ProbeChartDetail: View {
                 // qui est précisément ce qu'on est venu regarder.
                 Group {
                     if let selected {
-                        ProbeChartReadout(sample: selected, range: probe.equipment?.acceptedRange)
+                        ProbeChartReadout(
+                            sample: selected,
+                            range: probe.equipment?.acceptedRange,
+                            humidityRange: probe.equipment?.acceptedHumidityRange
+                        )
                     } else {
                         ProbeChartSummary(
                             samples: samples,
@@ -233,8 +247,35 @@ struct ProbeChartDetail: View {
                     selection: $selectedDate,
                     showsPoints: samples.count <= 200
                 )
+                .frame(maxHeight: probe.hasHumiditySensor ? 190 : .infinity)
                 .padding(.horizontal)
                 .padding(.top, 8)
+
+                // Deux courbes empilées plutôt qu'un double axe vertical.
+                // Superposer des degrés et des pour-cent sur un même cadre
+                // oblige à lire quelle échelle va avec quelle couleur, et on
+                // finit par croire qu'une courbe en croise une autre alors
+                // qu'elles n'ont aucun rapport. Empilées, l'axe des temps
+                // reste commun et chaque grandeur garde le sien.
+                if probe.hasHumiditySensor {
+                    HStack {
+                        Text("Humidité relative")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal)
+                    .padding(.top, 10)
+
+                    ProbeHumidityCanvas(
+                        samples: samples,
+                        range: probe.equipment?.acceptedHumidityRange,
+                        window: window,
+                        selection: $selectedDate
+                    )
+                    .frame(height: 96)
+                    .padding(.horizontal)
+                }
 
                 readingsList
             }
@@ -359,6 +400,7 @@ private struct ProbeChartReadout: View {
 
     let sample: ProbeSample
     let range: ClosedRange<Double>?
+    var humidityRange: ClosedRange<Double>?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -381,6 +423,22 @@ private struct ProbeChartReadout: View {
             }
 
             Spacer()
+
+            if let humidity = sample.humidity {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(String(format: "%.0f %%", humidity))
+                        .font(.title3.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            humidityRange.map { $0.contains(humidity) } ?? true
+                                ? AnyShapeStyle(.primary)
+                                : AnyShapeStyle(.red)
+                        )
+                    Text("Humidité")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             if !ProbeChartData.isCompliant(sample, range) {
                 Label("Hors plage", systemImage: "exclamationmark.triangle.fill")
@@ -512,6 +570,92 @@ private struct ProbeChartCanvas: View {
     }
 }
 
+/// La courbe d'humidité : même grammaire, autre grandeur.
+///
+/// Volontairement plus basse et sans points : l'humidité d'une étuve se lit
+/// comme une tendance, pas comme une suite de relevés. Ce qui compte est de
+/// voir quand elle décroche, et la bande de conformité le montre seule.
+private struct ProbeHumidityCanvas: View {
+
+    let samples: [ProbeSample]
+    let range: ClosedRange<Double>?
+    let window: ProbeChartWindow
+    @Binding var selection: Date?
+
+    private var points: [ProbeSample] {
+        samples.filter { $0.humidity != nil }
+    }
+
+    var body: some View {
+        Chart {
+            if let range {
+                RectangleMark(
+                    yStart: .value("Minimum admis", range.lowerBound),
+                    yEnd: .value("Maximum admis", range.upperBound)
+                )
+                .foregroundStyle(.teal.opacity(0.14))
+            }
+
+            ForEach(points) { sample in
+                LineMark(
+                    x: .value("Heure", sample.measuredAt),
+                    y: .value("Humidité", sample.humidity ?? 0)
+                )
+                .interpolationMethod(.monotone)
+                .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
+                .foregroundStyle(.teal)
+            }
+
+            ForEach(points.filter { sample in
+                guard let range, let humidity = sample.humidity else { return false }
+                return !range.contains(humidity)
+            }) { sample in
+                PointMark(
+                    x: .value("Heure", sample.measuredAt),
+                    y: .value("Humidité", sample.humidity ?? 0)
+                )
+                .symbolSize(40)
+                .foregroundStyle(.red)
+            }
+
+            if let selection,
+               let sample = ProbeChartData.nearest(to: selection, in: points),
+               let humidity = sample.humidity {
+                RuleMark(x: .value("Pointé", sample.measuredAt))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .foregroundStyle(.secondary)
+
+                PointMark(
+                    x: .value("Pointé", sample.measuredAt),
+                    y: .value("Humidité", humidity)
+                )
+                .symbolSize(110)
+                .foregroundStyle(.background)
+
+                PointMark(
+                    x: .value("Pointé", sample.measuredAt),
+                    y: .value("Humidité", humidity)
+                )
+                .symbolSize(60)
+                .foregroundStyle(.teal)
+            }
+        }
+        .chartYScale(domain: ProbeChartData.humidityDomain(samples: points, range: range))
+        .chartXSelection(value: $selection)
+        .chartXAxis(.hidden)
+        .chartYAxis {
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let percent = value.as(Double.self) {
+                        Text(String(format: "%.0f %%", percent))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Calculs partagés
 
 enum ProbeChartData {
@@ -536,6 +680,24 @@ enum ProbeChartData {
         return samples.min {
             abs($0.measuredAt.timeIntervalSince(date)) < abs($1.measuredAt.timeIntervalSince(date))
         }
+    }
+
+    /// L'échelle de l'humidité, bornée à 0–100 : au-delà, la grandeur
+    /// n'existe pas, et une marge qui déborderait ferait croire le contraire.
+    static func humidityDomain(samples: [ProbeSample], range: ClosedRange<Double>?)
+        -> ClosedRange<Double> {
+
+        let values = samples.compactMap(\.humidity)
+        var low = values.min() ?? 40
+        var high = values.max() ?? 80
+
+        if let range {
+            low = Swift.min(low, range.lowerBound)
+            high = Swift.max(high, range.upperBound)
+        }
+
+        let margin = Swift.max(3, (high - low) * 0.18)
+        return Swift.max(0, low - margin)...Swift.min(100, high + margin)
     }
 
     /// L'échelle verticale : les données ET la plage admise, avec une marge.

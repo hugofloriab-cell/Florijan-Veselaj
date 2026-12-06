@@ -40,6 +40,11 @@ import Observation
 struct ProbeStatus: Sendable {
     let serial: String
     let celsius: Double?
+    /// `nil` sur une sonde sans hygromètre comme sur un hygromètre en panne.
+    let humidity: Double?
+    /// Vrai dès que la trame porte un champ d'humidité, même invalide :
+    /// c'est ce qui distingue « pas de capteur » de « capteur muet ».
+    let carriesHumidity: Bool
     let batteryPercent: Int
     let pending: Int
     let flags: ProbeProtocol.Flags
@@ -53,6 +58,7 @@ struct ProbeReadingData: Sendable, Identifiable {
     let serial: String
     let measuredAt: Date
     let value: Double
+    let humidity: Double?
     let quality: SampleQuality
     let batteryPercent: Int
 }
@@ -63,6 +69,7 @@ struct DiscoveredProbe: Identifiable, Sendable {
     let name: String
     let rssi: Int
     let celsius: Double?
+    let humidity: Double?
     let isManualWake: Bool
 
     var signalLabel: String {
@@ -80,6 +87,11 @@ struct ProbeSettings: Sendable {
     var intervalMinutes: Int?
     var calibrationOffset: Double?
     var range: ClosedRange<Double>?
+
+    /// Plage d'humidité, en pour-cent. Une sonde v1 ne connaît pas la
+    /// commande 0x09 et la laisse simplement tomber : rien à tester ici.
+    var humidityRange: ClosedRange<Double>?
+
     var locationName: String?
 }
 
@@ -375,6 +387,7 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
                 name: serial,
                 rssi: RSSI.intValue,
                 celsius: frame?.celsius,
+                humidity: frame?.humidity,
                 isManualWake: frame?.flags.contains(.manualWake) ?? false
             )
             if let index = discovered.firstIndex(where: { $0.id == entry.id }) {
@@ -397,6 +410,8 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         onStatus?(ProbeStatus(
             serial: serial,
             celsius: frame.celsius,
+            humidity: frame.humidity,
+            carriesHumidity: frame.humidityCentis != nil,
             batteryPercent: Int(frame.batteryPercent),
             pending: Int(frame.pending),
             flags: frame.flags,
@@ -541,6 +556,7 @@ extension ProbeBluetooth: CBPeripheralDelegate {
                 serial: session.serial,
                 measuredAt: ProbeProtocol.date(ofTicks: record.ticks, currentTicks: state.ticks),
                 value: record.celsius ?? 0,
+                humidity: record.humidity,
                 quality: record.celsius == nil ? .failure
                        : (record.flags.contains(.sensorDown) ? .suspect : .ok),
                 batteryPercent: Int(record.batteryPercent)
@@ -595,6 +611,13 @@ extension ProbeBluetooth: CBPeripheralDelegate {
             send(.setThresholds(
                 min: Int16(clamping: Int((range.lowerBound * 100).rounded())),
                 max: Int16(clamping: Int((range.upperBound * 100).rounded()))
+            ))
+        }
+
+        if let humidityRange = settings.humidityRange {
+            send(.setHumidityThresholds(
+                min: UInt16(clamping: Int((humidityRange.lowerBound * 100).rounded())),
+                max: UInt16(clamping: Int((humidityRange.upperBound * 100).rounded()))
             ))
         }
 

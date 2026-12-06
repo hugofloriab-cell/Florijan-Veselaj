@@ -47,6 +47,11 @@ enum ProbeProtocol {
     /// Le code « pas de mesure », à ne jamais confondre avec −327,68 °C.
     static let invalidTemperature: Int16 = -32768
 
+    /// Son équivalent pour l'humidité, qui circule en centièmes de
+    /// pour-cent et ne dépasse donc jamais 10000. Un client qui l'oublie
+    /// affiche une étuve à 655,35 % HR.
+    static let invalidHumidity: UInt16 = 0xFFFF
+
     // MARK: - Drapeaux
 
     struct Flags: OptionSet, Sendable {
@@ -61,6 +66,9 @@ enum ProbeProtocol {
         static let sensorDown       = Flags(rawValue: 0x10)
         /// Quelqu'un vient de passer l'aimant ou d'appuyer sur le bouton.
         static let manualWake       = Flags(rawValue: 0x20)
+        /// Le capteur d'humidité est muet — distinct de celui de température.
+        static let humiditySensorDown = Flags(rawValue: 0x40)
+        static let humidityAlert      = Flags(rawValue: 0x80)
     }
 
     // MARK: - Commandes
@@ -72,6 +80,7 @@ enum ProbeProtocol {
         case setInterval(minutes: UInt8)
         case setOffset(centidegrees: Int16)
         case setThresholds(min: Int16, max: Int16)
+        case setHumidityThresholds(min: UInt16, max: UInt16)
         case stayAwake
         case setLocation(String)
 
@@ -97,6 +106,10 @@ enum ProbeProtocol {
                 out.append(0x06)
                 out.append(littleEndian: UInt16(bitPattern: low))
                 out.append(littleEndian: UInt16(bitPattern: high))
+            case .setHumidityThresholds(let low, let high):
+                out.append(0x09)
+                out.append(littleEndian: low)
+                out.append(littleEndian: high)
             case .stayAwake:
                 out.append(0x07)
             case .setLocation(let name):
@@ -131,6 +144,10 @@ enum ProbeProtocol {
         let batteryPercent: UInt8
         let pending: UInt16
         let flags: Flags
+        /// Absente des sondes v1, d'où l'optionnel : « pas de capteur » et
+        /// « capteur en panne » ne sont pas la même chose, et aucun des deux
+        /// n'est zéro pour cent.
+        let humidityCentis: UInt16?
 
         /// `nil` quand le capteur est muet : il n'y a alors pas de valeur,
         /// et inventer un zéro serait pire que ne rien dire.
@@ -139,12 +156,24 @@ enum ProbeProtocol {
                 ? nil : Double(centidegrees) / 100
         }
 
+        var humidity: Double? {
+            guard let humidityCentis,
+                  humidityCentis != ProbeProtocol.invalidHumidity
+            else { return nil }
+            return Double(humidityCentis) / 100
+        }
+
         init?(manufacturerData data: Data) {
             // 0xFFFF : identifiant d'usage privé, écrit en petit-boutiste.
+            //
+            // La version n'est pas vérifiée : c'est la LONGUEUR qui dit le
+            // format. Un champ de version se désynchronise le jour où
+            // quelqu'un oublie de l'incrémenter, une longueur jamais — et
+            // une sonde v1 doit continuer de fonctionner telle quelle.
             guard data.count >= 9,
                   data[data.startIndex] == 0xFF,
                   data[data.startIndex + 1] == 0xFF,
-                  data[data.startIndex + 2] == ProbeProtocol.version
+                  data[data.startIndex + 2] >= 1
             else { return nil }
 
             let b = [UInt8](data)
@@ -152,6 +181,7 @@ enum ProbeProtocol {
             batteryPercent = b[5]
             pending        = UInt16(b[6]) | UInt16(b[7]) << 8
             flags          = Flags(rawValue: b[8])
+            humidityCentis = b.count >= 11 ? UInt16(b[9]) | UInt16(b[10]) << 8 : nil
         }
     }
 
@@ -168,15 +198,22 @@ enum ProbeProtocol {
         let ticks: UInt32
         let unixReference: UInt32
         let offsetCentidegrees: Int16
+        let humidityCentis: UInt16?
 
         var celsius: Double? {
             lastCentidegrees == ProbeProtocol.invalidTemperature
                 ? nil : Double(lastCentidegrees) / 100
         }
 
-        init?(_ data: Data) {
-            guard data.count >= 20, data[data.startIndex] == ProbeProtocol.version
+        var humidity: Double? {
+            guard let humidityCentis,
+                  humidityCentis != ProbeProtocol.invalidHumidity
             else { return nil }
+            return Double(humidityCentis) / 100
+        }
+
+        init?(_ data: Data) {
+            guard data.count >= 20, data[data.startIndex] >= 1 else { return nil }
             let b = [UInt8](data)
 
             flags              = Flags(rawValue: b[1])
@@ -190,6 +227,7 @@ enum ProbeProtocol {
             unixReference      = UInt32(b[14]) | UInt32(b[15]) << 8
                                | UInt32(b[16]) << 16 | UInt32(b[17]) << 24
             offsetCentidegrees = Int16(bitPattern: UInt16(b[18]) | UInt16(b[19]) << 8)
+            humidityCentis     = b.count >= 22 ? UInt16(b[20]) | UInt16(b[21]) << 8 : nil
         }
     }
 
@@ -206,10 +244,18 @@ enum ProbeProtocol {
             let centidegrees: Int16
             let batteryPercent: UInt8
             let flags: Flags
+            let humidityCentis: UInt16?
 
             var celsius: Double? {
                 centidegrees == ProbeProtocol.invalidTemperature
                     ? nil : Double(centidegrees) / 100
+            }
+
+            var humidity: Double? {
+                guard let humidityCentis,
+                      humidityCentis != ProbeProtocol.invalidHumidity
+                else { return nil }
+                return Double(humidityCentis) / 100
             }
         }
 
@@ -221,16 +267,25 @@ enum ProbeProtocol {
             let count = Int(UInt16(b[2]) | UInt16(b[3]) << 8)
 
             guard count > 0 else { records = []; return }
-            guard b.count >= 4 + count * 8 else { return nil }
+
+            // Le pas se DÉDUIT du paquet : 8 octets sans humidité, 10 avec.
+            // L'application n'a donc rien à savoir de la version de la
+            // sonde, et un futur enregistrement plus large passera sans
+            // qu'on y touche.
+            let stride = (b.count - 4) / count
+            guard stride >= 8, 4 + count * stride <= b.count else { return nil }
 
             records = (0..<count).map { k in
-                let o = 4 + k * 8
+                let o = 4 + k * stride
                 return Record(
                     ticks: UInt32(b[o]) | UInt32(b[o + 1]) << 8
                          | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24,
                     centidegrees: Int16(bitPattern: UInt16(b[o + 4]) | UInt16(b[o + 5]) << 8),
                     batteryPercent: b[o + 6],
-                    flags: Flags(rawValue: b[o + 7])
+                    flags: Flags(rawValue: b[o + 7]),
+                    humidityCentis: stride >= 10
+                        ? UInt16(b[o + 8]) | UInt16(b[o + 9]) << 8
+                        : nil
                 )
             }
         }
