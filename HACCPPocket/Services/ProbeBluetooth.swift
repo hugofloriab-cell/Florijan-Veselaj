@@ -278,7 +278,11 @@ final class ProbeBluetooth: NSObject {
     /// elle dort, et aucune connexion n'aboutit. On le dit plutôt que de
     /// laisser tourner une tentative vouée à expirer.
     @discardableResult
-    func syncNow(serial: String, settings: ProbeSettings = ProbeSettings()) -> Bool {
+    /// `settings` est optionnel plutôt que muni d'une valeur par défaut :
+    /// un argument par défaut s'évalue hors de l'acteur principal, ce que
+    /// la concurrence stricte signale.
+    func syncNow(serial: String, settings: ProbeSettings? = nil) -> Bool {
+        let settings = settings ?? ProbeSettings()
         guard let seen = lastSeen[serial],
               Date.now.timeIntervalSince(seen.at) < 30
         else {

@@ -333,10 +333,12 @@ struct ProbeChartDetail: View {
                                     : AnyShapeStyle(.red)
                             )
                     }
+                    // Une vue, pas un `ShapeStyle` : `listRowBackground`
+                    // prend ce qu'elle affiche, pas de quoi le peindre.
                     .listRowBackground(
                         selected?.id == sample.id
-                            ? AnyShapeStyle(.tint.opacity(0.12))
-                            : AnyShapeStyle(.clear)
+                            ? Color.accentColor.opacity(0.12)
+                            : Color.clear
                     )
                 }
             } header: {
