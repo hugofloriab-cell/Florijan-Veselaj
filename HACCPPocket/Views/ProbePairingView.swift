@@ -367,8 +367,7 @@ struct ProbeDetailView: View {
     var body: some View {
         List {
             Section {
-                ProbeChart(probe: probe)
-                    .frame(height: 220)
+                ProbeChartCard(probe: probe)
                     .listRowInsets(EdgeInsets())
                     .padding(.vertical, 8)
             }
@@ -507,62 +506,5 @@ struct ProbeDetailView: View {
             ProbeSettings(calibrationOffset: probe.calibrationOffset),
             toSerialNamed: probe.advertisedName
         )
-    }
-}
-
-// MARK: - La courbe
-
-struct ProbeChart: View {
-
-    let probe: TemperatureProbe
-
-    private var samples: [ProbeSample] {
-        let since = Date.now.addingTimeInterval(-24 * 3600)
-        return probe.samples
-            .filter { $0.isUsable && $0.measuredAt >= since }
-            .sorted { $0.measuredAt < $1.measuredAt }
-    }
-
-    var body: some View {
-        Chart {
-            if let range = probe.equipment?.acceptedRange {
-                RectangleMark(
-                    yStart: .value("Min", range.lowerBound),
-                    yEnd: .value("Max", range.upperBound)
-                )
-                .foregroundStyle(.green.opacity(0.10))
-            }
-
-            ForEach(samples) { sample in
-                LineMark(
-                    x: .value("Heure", sample.measuredAt),
-                    y: .value("Température", sample.value)
-                )
-                .interpolationMethod(.monotone)
-                .foregroundStyle(.tint)
-
-                // Les mesures douteuses sont montrées, pas cachées : un
-                // registre dont on efface ce qui dérange ne prouve rien.
-                if sample.quality == .suspect {
-                    PointMark(
-                        x: .value("Heure", sample.measuredAt),
-                        y: .value("Température", sample.value)
-                    )
-                    .foregroundStyle(.orange)
-                    .symbolSize(40)
-                }
-            }
-        }
-        .chartXAxis { AxisMarks(values: .stride(by: .hour, count: 6)) }
-        .chartYAxis { AxisMarks(position: .leading) }
-        .overlay {
-            if samples.isEmpty {
-                ContentUnavailableView(
-                    "Aucune mesure",
-                    systemImage: "chart.xyaxis.line",
-                    description: Text("Les relevés arriveront à la prochaine fenêtre radio.")
-                )
-            }
-        }
     }
 }
