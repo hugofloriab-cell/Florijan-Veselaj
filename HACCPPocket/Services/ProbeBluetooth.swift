@@ -137,6 +137,13 @@ final class ProbeBluetooth: NSObject {
     @ObservationIgnored private var session: SyncSession?
     @ObservationIgnored private var lastSync: [String: Date] = [:]
 
+    /// Dernier identifiant CoreBluetooth vu pour chaque sonde, et quand.
+    ///
+    /// Une sonde ne se laisse joindre que pendant sa fenêtre radio. Savoir
+    /// qu'elle vient de parler, c'est savoir qu'on peut encore l'appeler —
+    /// au-delà de quelques secondes, elle dort et la connexion échouera.
+    @ObservationIgnored private var lastSeen: [String: (id: UUID, at: Date)] = [:]
+
     /// Sondes vues pendant l'appairage dont l'annonce ne portait pas l'UUID
     /// de service. Elles marcheront au premier plan, jamais en arrière-plan.
     private(set) var advertisesWithoutService: Set<String> = []
@@ -252,6 +259,32 @@ final class ProbeBluetooth: NSObject {
 
     @ObservationIgnored private var pendingSettings: [String: ProbeSettings] = [:]
 
+    /// Va chercher l'historique tout de suite, sans attendre que la sonde
+    /// annonce des relevés en attente.
+    ///
+    /// Ne marche que si la sonde a parlé il y a peu : entre deux fenêtres
+    /// elle dort, et aucune connexion n'aboutit. On le dit plutôt que de
+    /// laisser tourner une tentative vouée à expirer.
+    @discardableResult
+    func syncNow(serial: String, settings: ProbeSettings = ProbeSettings()) -> Bool {
+        guard let seen = lastSeen[serial],
+              Date.now.timeIntervalSince(seen.at) < 30
+        else {
+            syncStatus = "\(serial) ne répond pas. Passez l'aimant et réessayez."
+            return false
+        }
+
+        lastSync.removeValue(forKey: serial)        // on force, on n'attend pas le repos
+        connect(identifier: seen.id, serial: serial, settings: settings, isPairing: false)
+        return true
+    }
+
+    /// Vrai quand la sonde a parlé assez récemment pour être joignable.
+    func isReachable(serial: String) -> Bool {
+        guard let seen = lastSeen[serial] else { return false }
+        return Date.now.timeIntervalSince(seen.at) < 30
+    }
+
     func cancel() {
         if let session { central?.cancelPeripheralConnection(session.peripheral) }
         session = nil
@@ -358,6 +391,8 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         }
 
         guard let frame else { return }
+
+        lastSeen[serial] = (peripheral.identifier, .now)
 
         onStatus?(ProbeStatus(
             serial: serial,

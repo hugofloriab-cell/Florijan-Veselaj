@@ -373,6 +373,8 @@ struct ProbeDetailView: View {
                     .padding(.vertical, 8)
             }
 
+            cadenceSection
+
             Section("Identité") {
                 TextField("Nom", text: $probe.label)
                 LabeledContent("Diffusé sous") {
@@ -397,6 +399,63 @@ struct ProbeDetailView: View {
         }
         .navigationTitle(probe.label)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// La cadence de mesure, et de quoi synchroniser tout de suite.
+    ///
+    /// Ce réglage était imposé au moment de l'appairage, sans possibilité
+    /// d'y revenir — une sonde réglée à trente minutes ne donnait alors plus
+    /// signe de vie pendant une demi-heure, et rien dans l'écran ne disait
+    /// pourquoi.
+    ///
+    /// La cadence décide de l'autonomie bien plus que tout le reste : une
+    /// mesure par minute consomme trente fois une mesure par demi-heure.
+    /// Trente minutes suffisent à une chambre froide, dont l'inertie se
+    /// compte en dizaines de minutes ; la minute ne sert qu'à l'établi.
+    private var cadenceSection: some View {
+        Section {
+            Picker("Une mesure toutes les", selection: $probe.intervalMinutes) {
+                ForEach([1, 5, 10, 15, 30, 60], id: \.self) { minutes in
+                    Text("\(minutes) min").tag(minutes)
+                }
+            }
+            .onChange(of: probe.intervalMinutes) { _, minutes in
+                // Posé en attente : la sonde dort, le réglage partira à sa
+                // prochaine fenêtre radio — ou tout de suite si on synchronise.
+                bluetooth.push(
+                    ProbeSettings(intervalMinutes: minutes),
+                    toSerialNamed: probe.advertisedName
+                )
+            }
+
+            Button {
+                bluetooth.syncNow(
+                    serial: probe.advertisedName,
+                    settings: ProbeSettings(
+                        intervalMinutes: probe.intervalMinutes,
+                        calibrationOffset: probe.calibrationOffset,
+                        range: probe.monitoredRange,
+                        locationName: probe.equipment?.name
+                    )
+                )
+            } label: {
+                Label("Synchroniser maintenant", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(bluetooth.syncingSerial != nil)
+
+            if let status = bluetooth.syncStatus,
+               bluetooth.syncingSerial == probe.advertisedName || bluetooth.syncingSerial == nil {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+
+        } header: {
+            Text("Cadence")
+        } footer: {
+            Text("Le changement part à la prochaine fenêtre radio de la sonde. "
+                 + "Pour l'appliquer tout de suite, passez l'aimant puis touchez "
+                 + "« Synchroniser maintenant » dans les secondes qui suivent — "
+                 + "entre deux fenêtres, la sonde dort et ne répond pas.")
+        }
     }
 
     /// La vérification contre un thermomètre étalonné.
