@@ -1,0 +1,17 @@
+{
+  "name": "haccp-pocket-relais",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Relais entre les passerelles de sondes et l'application HACCP Pocket.",
+  "main": "serveur.js",
+  "scripts": {
+    "start": "node serveur.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "better-sqlite3": "11.8.1"
+  }
+}

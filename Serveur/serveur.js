@@ -1,0 +1,352 @@
+/*
+ *  serveur.js — le relais de HACCP Pocket.
+ *
+ *  ───────────────────────────────────────────────────────────────────────
+ *  CE QU'IL FAIT, ET CE QU'IL NE FERA JAMAIS
+ *  ───────────────────────────────────────────────────────────────────────
+ *
+ *  Il reçoit les relevés que les passerelles lui poussent, et il les rend à
+ *  l'application. C'est tout, pour l'instant — l'assistant viendra s'y
+ *  greffer plus tard, puisqu'il a besoin de la même machine pour garder sa
+ *  clé hors du binaire.
+ *
+ *  Ce qu'il ne fera pas : décider. Aucune règle sanitaire ici, aucun calcul
+ *  de conformité, aucune alerte. Ces jugements vivent dans l'application,
+ *  où ils sont lisibles et vérifiables par l'utilisateur. Un serveur qui se
+ *  met à juger devient une boîte noire qu'un inspecteur ne peut pas ouvrir.
+ *
+ *  ───────────────────────────────────────────────────────────────────────
+ *  LA CHAÎNE DE GARDE
+ *  ───────────────────────────────────────────────────────────────────────
+ *
+ *  Une sonde garde ses relevés jusqu'à ce qu'on les acquitte. La passerelle
+ *  ne les acquitte qu'après un 2xx d'ici. Et ce 2xx n'est rendu qu'une fois
+ *  la transaction SQLite validée.
+ *
+ *  La conséquence tient en une phrase : à n'importe quel moment, couper le
+ *  courant ne perd rien. Au pire un relevé arrive deux fois, et le doublon
+ *  est écarté par la clé unique.
+ *
+ *  ───────────────────────────────────────────────────────────────────────
+ *  POURQUOI SQLITE ET PAS UNE VRAIE BASE
+ *  ───────────────────────────────────────────────────────────────────────
+ *
+ *  Un restaurant produit quelques milliers de lignes par jour. SQLite en
+ *  encaisse des millions sans transpirer, et la sauvegarde est la copie
+ *  d'un fichier — ce qui compte quand la personne d'astreinte est un
+ *  cuisinier. Le jour où ça ne suffira plus, ce sera un bon problème.
+ */
+
+import http from "node:http";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
+
+const PORT = Number(process.env.PORT ?? 8080);
+const FICHIER = process.env.BASE ?? "./haccp.sqlite";
+
+/*  Les jetons, un par site, au format « site:jeton ».
+ *
+ *  En variable d'environnement et jamais dans le code : ce fichier ira
+ *  dans un dépôt, pas les jetons.
+ */
+const JETONS = new Map(
+  (process.env.JETONS ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const [site, jeton] = p.split(":");
+      return [jeton, site];
+    })
+);
+
+if (JETONS.size === 0) {
+  console.error("Aucun jeton. Exemple : JETONS=comptoir-du-midi:un-secret-long");
+  process.exit(1);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  La base
+// ═══════════════════════════════════════════════════════════════════════
+
+const base = new Database(FICHIER);
+
+/*  WAL : un lecteur ne bloque plus un écrivain. Sans ça, l'application qui
+ *  consulte pendant qu'une passerelle pousse se prend un « database is
+ *  locked », et c'est exactement au coup de feu que les deux se croisent.
+ */
+base.pragma("journal_mode = WAL");
+base.pragma("synchronous = NORMAL");
+
+base.exec(`
+  CREATE TABLE IF NOT EXISTS releve (
+    id          TEXT PRIMARY KEY,
+    site        TEXT NOT NULL,
+    sonde       TEXT NOT NULL,
+    mesure_a    TEXT NOT NULL,   -- ISO 8601, UTC
+    centi       INTEGER,         -- température ×100, NULL si capteur muet
+    humidite    INTEGER,         -- humidité ×100, NULL si pas d'hygromètre
+    pile        INTEGER,
+    drapeaux    INTEGER NOT NULL DEFAULT 0,
+    recu_a      TEXT NOT NULL,
+    passerelle  TEXT
+  );
+
+  -- L'anti-doublon. Une passerelle qui n'a pas reçu notre réponse
+  -- renvoie son lot : c'est voulu, et c'est ici que ça se règle.
+  CREATE UNIQUE INDEX IF NOT EXISTS releve_unique
+    ON releve (site, sonde, mesure_a);
+
+  CREATE INDEX IF NOT EXISTS releve_lecture
+    ON releve (site, mesure_a DESC);
+
+  CREATE TABLE IF NOT EXISTS sonde (
+    site        TEXT NOT NULL,
+    sonde       TEXT NOT NULL,
+    vue_a       TEXT NOT NULL,
+    centi       INTEGER,
+    humidite    INTEGER,
+    pile        INTEGER,
+    drapeaux    INTEGER NOT NULL DEFAULT 0,
+    passerelle  TEXT,
+    PRIMARY KEY (site, sonde)
+  );
+`);
+
+const inserer = base.prepare(`
+  INSERT OR IGNORE INTO releve
+    (id, site, sonde, mesure_a, centi, humidite, pile, drapeaux, recu_a, passerelle)
+  VALUES
+    (@id, @site, @sonde, @mesure_a, @centi, @humidite, @pile, @drapeaux, @recu_a, @passerelle)
+`);
+
+const majSonde = base.prepare(`
+  INSERT INTO sonde (site, sonde, vue_a, centi, humidite, pile, drapeaux, passerelle)
+  VALUES (@site, @sonde, @vue_a, @centi, @humidite, @pile, @drapeaux, @passerelle)
+  ON CONFLICT(site, sonde) DO UPDATE SET
+    vue_a      = excluded.vue_a,
+    centi      = COALESCE(excluded.centi, sonde.centi),
+    humidite   = COALESCE(excluded.humidite, sonde.humidite),
+    pile       = excluded.pile,
+    drapeaux   = excluded.drapeaux,
+    passerelle = excluded.passerelle
+  WHERE excluded.vue_a > sonde.vue_a
+`);
+
+/*  Tout le lot dans une seule transaction.
+ *
+ *  Ce n'est pas qu'une question de vitesse : la passerelle acquitte sa
+ *  sonde sur notre réponse. Si la moitié d'un lot passait et que l'autre
+ *  échouait, elle acquitterait quand même, et les relevés perdus le
+ *  seraient définitivement — la sonde les aurait effacés.
+ */
+const enregistrerLot = base.transaction((site, passerelle, lots) => {
+  const recu = new Date().toISOString();
+  let ecrits = 0;
+
+  for (const lot of lots) {
+    const sonde = String(lot.sonde ?? "").slice(0, 32);
+    if (!sonde) continue;
+
+    // Le dernier relevé RETENU, pas le dernier reçu.
+    //
+    // Nuance apprise en testant : avec `releves.at(-1)`, un relevé dont la
+    // date était refusée — horloge de passerelle déréglée — n'entrait pas
+    // dans l'historique mais devenait quand même l'état courant de la
+    // sonde, daté de son heure d'arrivée. Ce qu'on refuse d'écrire ne doit
+    // rien devenir.
+    let retenu = null;
+    let dateRetenue = null;
+
+    for (const r of lot.releves ?? []) {
+      const mesure = normaliserDate(r.mesure_a);
+      if (!mesure) continue;
+
+      if (!dateRetenue || mesure > dateRetenue) {
+        retenu = r;
+        dateRetenue = mesure;
+      }
+
+      const resultat = inserer.run({
+        id: randomUUID(),
+        site,
+        sonde,
+        mesure_a: mesure,
+        centi: entierOuNull(r.centi),
+        humidite: entierOuNull(r.humidite),
+        pile: entierOuNull(r.pile),
+        drapeaux: Number(r.drapeaux ?? 0) & 0xff,
+        recu_a: recu,
+        passerelle,
+      });
+      ecrits += resultat.changes;
+    }
+
+    if (retenu) {
+      majSonde.run({
+        site,
+        sonde,
+        vue_a: dateRetenue,
+        centi: entierOuNull(retenu.centi),
+        humidite: entierOuNull(retenu.humidite),
+        pile: entierOuNull(retenu.pile),
+        drapeaux: Number(retenu.drapeaux ?? 0) & 0xff,
+        passerelle,
+      });
+    }
+  }
+
+  return ecrits;
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Outils
+// ═══════════════════════════════════════════════════════════════════════
+
+function entierOuNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+/*  Une date venue du réseau n'est pas une date tant qu'on ne l'a pas
+ *  vérifiée. On refuse aussi le futur lointain : une passerelle dont
+ *  l'horloge part en vrille écrirait des relevés datés de 2038, qui
+ *  resteraient en tête de liste pour toujours.
+ */
+function normaliserDate(valeur) {
+  const d = new Date(valeur);
+  if (Number.isNaN(d.getTime())) return null;
+
+  const maintenant = Date.now();
+  if (d.getTime() > maintenant + 3600_000) return null;          // +1 h
+  if (d.getTime() < maintenant - 400 * 86_400_000) return null;  // −400 j
+  return d.toISOString();
+}
+
+function lireCorps(requete, limite = 1_000_000) {
+  return new Promise((resoudre, rejeter) => {
+    let total = 0;
+    const morceaux = [];
+    requete.on("data", (c) => {
+      total += c.length;
+      if (total > limite) {
+        rejeter(new Error("corps trop volumineux"));
+        requete.destroy();
+        return;
+      }
+      morceaux.push(c);
+    });
+    requete.on("end", () => resoudre(Buffer.concat(morceaux).toString("utf8")));
+    requete.on("error", rejeter);
+  });
+}
+
+function repondre(reponse, code, charge) {
+  const corps = JSON.stringify(charge);
+  reponse.writeHead(code, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  reponse.end(corps);
+}
+
+/*  Le site qui va avec le jeton présenté, ou `null`.
+ *
+ *  Comparaison en temps constant volontairement omise : les jetons font
+ *  trente-deux caractères aléatoires, et une attaque temporelle sur une
+ *  table en mémoire derrière un réseau n'est pas le risque de ce service.
+ *  Ce qui compte, c'est qu'ils soient longs et jamais écrits dans le code.
+ */
+function siteDe(requete) {
+  const entete = requete.headers.authorization ?? "";
+  const jeton = entete.startsWith("Bearer ") ? entete.slice(7).trim() : "";
+  return JETONS.get(jeton) ?? null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Les routes
+// ═══════════════════════════════════════════════════════════════════════
+
+const serveur = http.createServer(async (requete, reponse) => {
+  const url = new URL(requete.url, "http://local");
+
+  if (url.pathname === "/v1/sante") {
+    return repondre(reponse, 200, { etat: "ok", heure: new Date().toISOString() });
+  }
+
+  const site = siteDe(requete);
+  if (!site) return repondre(reponse, 401, { erreur: "jeton invalide" });
+
+  // ── La passerelle pousse ses relevés
+  if (requete.method === "POST" && url.pathname === "/v1/releves") {
+    let charge;
+    try {
+      charge = JSON.parse(await lireCorps(requete));
+    } catch {
+      return repondre(reponse, 400, { erreur: "JSON illisible" });
+    }
+
+    const passerelle = String(charge.passerelle ?? "").slice(0, 32) || null;
+    const lots = Array.isArray(charge.sondes) ? charge.sondes : [];
+    if (lots.length === 0) return repondre(reponse, 400, { erreur: "aucune sonde" });
+
+    try {
+      const ecrits = enregistrerLot(site, passerelle, lots);
+      // Le 200 n'est rendu qu'ici : la transaction est validée, la
+      // passerelle peut acquitter ses sondes sans rien risquer.
+      return repondre(reponse, 200, { ecrits });
+    } catch (erreur) {
+      console.error("écriture refusée :", erreur.message);
+      return repondre(reponse, 500, { erreur: "écriture refusée" });
+    }
+  }
+
+  // ── L'application lit
+  if (requete.method === "GET" && url.pathname === "/v1/releves") {
+    const depuis = normaliserDate(url.searchParams.get("depuis"))
+      ?? new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const sonde = url.searchParams.get("sonde");
+    const limite = Math.min(Number(url.searchParams.get("limite") ?? 5000), 20_000);
+
+    const lignes = sonde
+      ? base.prepare(`SELECT sonde, mesure_a, centi, humidite, pile, drapeaux
+                        FROM releve WHERE site = ? AND sonde = ? AND mesure_a > ?
+                       ORDER BY mesure_a LIMIT ?`).all(site, sonde, depuis, limite)
+      : base.prepare(`SELECT sonde, mesure_a, centi, humidite, pile, drapeaux
+                        FROM releve WHERE site = ? AND mesure_a > ?
+                       ORDER BY mesure_a LIMIT ?`).all(site, depuis, limite);
+
+    return repondre(reponse, 200, { releves: lignes });
+  }
+
+  // ── L'état courant de chaque sonde
+  if (requete.method === "GET" && url.pathname === "/v1/sondes") {
+    const lignes = base
+      .prepare(`SELECT sonde, vue_a, centi, humidite, pile, drapeaux, passerelle
+                  FROM sonde WHERE site = ? ORDER BY sonde`)
+      .all(site);
+    return repondre(reponse, 200, { sondes: lignes });
+  }
+
+  repondre(reponse, 404, { erreur: "route inconnue" });
+});
+
+serveur.listen(PORT, () => {
+  console.log(`relais HACCP Pocket — port ${PORT}, base ${FICHIER}`);
+  console.log(`${JETONS.size} site(s) : ${[...JETONS.values()].join(", ")}`);
+});
+
+/*  Fermeture propre : SQLite en WAL doit poser son point de contrôle,
+ *  sinon un redémarrage laisse un fichier -wal qui grossit sans fin.
+ */
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => {
+    serveur.close(() => {
+      base.pragma("wal_checkpoint(TRUNCATE)");
+      base.close();
+      process.exit(0);
+    });
+  });
+}
