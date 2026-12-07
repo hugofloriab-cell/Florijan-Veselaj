@@ -22,13 +22,12 @@ struct TemperatureListView: View {
     @State private var showsArchived = false
     @State private var showsPaywall = false
 
-    /// Le lien avec les sondes sans fil.
+    /// Le collecteur de l'application, pas celui de cet écran.
     ///
-    /// Porté par cet écran et non par l'application entière : la collecte
-    /// s'arrête quand on quitte l'onglet, ce qui est le comportement voulu
-    /// tant que le mode d'arrière-plan n'est pas activé dans le projet. Le
-    /// jour où il le sera, cet objet remontera au niveau de l'app.
-    @State private var probeBluetooth = ProbeBluetooth()
+    /// Il écoute quel que soit l'onglet affiché, et même en arrière-plan :
+    /// une sonde qui annonce quelques secondes par minute ne doit pas
+    /// dépendre de l'onglet qu'on regarde.
+    @Environment(ProbeBluetooth.self) private var probeBluetooth
 
     private var visibleEquipments: [Equipment] {
         equipments.filter { showsArchived || $0.isActive }
@@ -97,21 +96,10 @@ struct TemperatureListView: View {
             }
             .navigationTitle("Températures")
             .task {
-                // Une seule fois : `.task` ne repart qu'au retour sur l'écran,
-                // et `start()` comme les abonnements sont idempotents.
-                let recorder = ProbeRecorder(context: modelContext)
-
-                probeBluetooth.onStatus  = { recorder.updateStatus($0) }
-                probeBluetooth.onHistory = { recorder.recordHistory($0, $1) }
-
-                probeBluetooth.start()
-                probeBluetooth.startCollecting()
-
-                // Les deux relevés du jour, écrits même si personne n'a
-                // ouvert l'application avant midi.
-                recorder.writeDailySummaries()
-                recorder.purgeOldSamples()
-
+                // Le ramassage et l'écriture au registre sont branchés à
+                // l'ouverture du registre, dans `AppRootView`. Il ne reste
+                // ici que l'autorisation de notifier, qui demande un écran
+                // à l'avant-plan pour que la demande ait un sens.
                 await NotificationService.shared.requestAuthorizationIfNeeded()
             }
             .toolbar {

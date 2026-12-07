@@ -114,6 +114,18 @@ final class ProbeBluetooth: NSObject {
         }
     }
 
+    /// L'unique collecteur de l'application.
+    ///
+    /// Il ne peut pas vivre dans un écran. Une sonde annonce quelques
+    /// secondes toutes les minutes : si l'écoute s'arrête dès qu'on quitte
+    /// l'onglet Températures — c'est-à-dire presque tout le temps — les
+    /// relevés s'accumulent dans la sonde et personne ne vient les chercher.
+    static let shared = ProbeBluetooth()
+
+    /// L'identifiant qui permet à iOS de relancer l'application en arrière-plan
+    /// quand une sonde réapparaît, même si elle a été fermée entre-temps.
+    private static let restoreIdentifier = "haccp.probes.central"
+
     private(set) var availability: Availability = .starting
 
     /// Ce qu'on VEUT écouter, indépendamment de ce que la radio sait faire à
@@ -208,7 +220,14 @@ final class ProbeBluetooth: NSObject {
         central = CBCentralManager(
             delegate: self,
             queue: .main,
-            options: [CBCentralManagerOptionShowPowerAlertKey: false]
+            options: [
+                CBCentralManagerOptionShowPowerAlertKey: false,
+                // Sans cet identifiant, une application fermée ne redémarre
+                // jamais pour une sonde : il faudrait l'ouvrir à la main
+                // chaque fois qu'on repasse à portée. Avec lui, iOS la
+                // relance en arrière-plan sur la première annonce reçue.
+                CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier
+            ]
         )
     }
 
@@ -402,6 +421,26 @@ final class ProbeBluetooth: NSObject {
 // MARK: - CBCentralManagerDelegate
 
 extension ProbeBluetooth: CBCentralManagerDelegate {
+
+    /// iOS rend la main après avoir relancé l'application pour nous.
+    ///
+    /// On ne récupère pas la session en cours : rien n'était acquitté, donc
+    /// rien n'est perdu, et une connexion à moitié faite est plus dangereuse
+    /// à reprendre qu'à refaire. On coupe et on se remet à écouter.
+    func centralManager(
+        _ central: CBCentralManager,
+        willRestoreState state: [String: Any]
+    ) {
+        let restored = state[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        for peripheral in restored {
+            peripheral.delegate = self
+            central.cancelPeripheralConnection(peripheral)
+        }
+
+        session = nil
+        syncingSerial = nil
+        isCollecting = true
+    }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {

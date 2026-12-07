@@ -25,6 +25,12 @@ struct HACCPPocketApp: App {
         _preferences = State(initialValue: UserPreferences.shared)
         _notificationService = State(initialValue: NotificationService.shared)
         _subscription = State(initialValue: SubscriptionManager.shared)
+
+        // Démarré ici et non dans un écran : avec la restauration d'état,
+        // iOS peut relancer l'application en arrière-plan pour une sonde,
+        // et il livre l'événement très tôt — avant que la moindre vue
+        // n'existe. Un collecteur créé plus tard le manquerait.
+        ProbeBluetooth.shared.start()
     }
 
     var body: some Scene {
