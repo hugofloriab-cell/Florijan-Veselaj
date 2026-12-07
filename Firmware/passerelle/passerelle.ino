@@ -74,18 +74,22 @@ static BLEUUID UUID_COMMANDE  ("e9ea0004-6d2c-4f8b-9a35-0b7c1d4e5f60");
 
 #define MAX_RELEVES 160          /* par connexion ; au-delà, tour suivant */
 
-/*  L'API de balayage a changé entre les cœurs Arduino 2.x et 3.x : ce qui
- *  était rendu par valeur l'est par pointeur. Deux macros suffisent à
- *  couvrir les deux, et c'est préférable à un code qui ne compile que chez
- *  celui qui l'a écrit.
+/*  L'API de balayage a changé entre les cœurs Arduino 2.x et 3.x, et pas
+ *  de façon cohérente : selon la version, `getResults()` rend un pointeur
+ *  là où `getDevice()` rend encore une valeur.
+ *
+ *  Plutôt que de parier sur un numéro de version — ce que j'ai fait, et qui
+ *  n'a pas compilé — on laisse le compilateur choisir. Deux surcharges, et
+ *  les deux formes passent.
  */
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   #define RESULTATS_DU_SCAN(scan)   (*(scan)->getResults())
-  #define SONDE_DU_SCAN(res, i)     (*(res).getDevice(i))
 #else
   #define RESULTATS_DU_SCAN(scan)   ((scan)->getResults())
-  #define SONDE_DU_SCAN(res, i)     ((res).getDevice(i))
 #endif
+
+static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice  d) { return d; }
+static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice* d) { return *d; }
 
 #if TRACE
   #define trace(...) do { Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
@@ -127,6 +131,16 @@ static uint8_t  nbTrouvees = 0;
 
 /* Le déversement en cours. Variables globales parce que la notification
    BLE arrive dans un rappel qui ne peut rien rendre. */
+/*  Un seul client, créé au démarrage et réutilisé.
+ *
+ *  `BLEDevice::deleteClient()` a disparu entre les versions du cœur, et un
+ *  `delete` direct passerait à côté de la table interne que la pile BLE
+ *  tient. Plutôt que de chercher la bonne incantation : on n'en crée
+ *  qu'un, on le connecte et on le déconnecte. Rien à détruire, rien à
+ *  fuir.
+ */
+static BLEClient* clientBLE = nullptr;
+
 static Releve  tampon[MAX_RELEVES];
 static uint16_t nbRecus = 0;
 static uint16_t premierIndex = 0;
@@ -162,7 +176,7 @@ static void retenirSondes(BLEScan* scan) {
   int total = resultats.getCount();
 
   for (int i = 0; i < total && nbTrouvees < MAX_SONDES; i++) {
-    BLEAdvertisedDevice device = SONDE_DU_SCAN(resultats, i);
+    BLEAdvertisedDevice device = versDevice(resultats.getDevice(i));
 
     if (!device.haveServiceUUID() || !device.isAdvertisingService(UUID_SERVICE)) continue;
     if (!device.haveManufacturerData()) continue;
@@ -273,9 +287,9 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   bool ouvert;
 
 #if VERIFIER_CERTIFICAT
-  WiFiClientSecure client;
-  client.setCACert(CERTIFICAT_RACINE);
-  ouvert = http.begin(client, SERVEUR_URL);
+  WiFiClientSecure clientBLE;
+  clientBLE.setCACert(CERTIFICAT_RACINE);
+  ouvert = http.begin(clientBLE, SERVEUR_URL);
 #else
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
@@ -306,23 +320,20 @@ static void traiter(const SondeVue& vue) {
   premierIndex = 0;
   deversementFini = false;
 
-  BLEClient* client = BLEDevice::createClient();
-  if (!client->connect(*vue.adresse)) {
+  if (!clientBLE->connect(*vue.adresse)) {
     trace("  connexion refusée");
-    BLEDevice::deleteClient(client);
     return;
   }
 
-  BLERemoteService* service = client->getService(UUID_SERVICE);
-  if (!service) { trace("  service absent"); client->disconnect();
-                  BLEDevice::deleteClient(client); return; }
+  BLERemoteService* service = clientBLE->getService(UUID_SERVICE);
+  if (!service) { trace("  service absent"); clientBLE->disconnect(); return; }
 
   BLERemoteCharacteristic* cEtat      = service->getCharacteristic(UUID_ETAT);
   BLERemoteCharacteristic* cHisto     = service->getCharacteristic(UUID_HISTORIQUE);
   BLERemoteCharacteristic* cCommande  = service->getCharacteristic(UUID_COMMANDE);
   if (!cEtat || !cHisto || !cCommande) {
     trace("  caractéristiques incomplètes");
-    client->disconnect(); BLEDevice::deleteClient(client); return;
+    clientBLE->disconnect(); return;
   }
 
   /* L'état d'abord : il porte les tics courants, sans lesquels aucun
@@ -330,7 +341,7 @@ static void traiter(const SondeVue& vue) {
   auto etat = cEtat->readValue();
   if (etat.length() < 20) {
     trace("  état illisible");
-    client->disconnect(); BLEDevice::deleteClient(client); return;
+    clientBLE->disconnect(); return;
   }
   const uint8_t* e = (const uint8_t*)etat.c_str();
   uint16_t attente      = lireU16(e + 8);
@@ -338,7 +349,7 @@ static void traiter(const SondeVue& vue) {
 
   if (attente == 0) {
     trace("  rien à prendre");
-    client->disconnect(); BLEDevice::deleteClient(client); return;
+    clientBLE->disconnect(); return;
   }
 
   cHisto->registerForNotify(surHistorique);
@@ -347,11 +358,11 @@ static void traiter(const SondeVue& vue) {
   cCommande->writeValue(ordre, sizeof(ordre), true);
 
   uint32_t limite = millis() + 15000;
-  while (!deversementFini && millis() < limite && client->isConnected()) delay(20);
+  while (!deversementFini && millis() < limite && clientBLE->isConnected()) delay(20);
 
   if (nbRecus == 0) {
     trace("  rien reçu");
-    client->disconnect(); BLEDevice::deleteClient(client); return;
+    clientBLE->disconnect(); return;
   }
 
   /* L'heure réelle, prise maintenant : plus on attend entre la lecture des
@@ -359,7 +370,7 @@ static void traiter(const SondeVue& vue) {
   time_t maintenant = time(nullptr);
   if (maintenant < 1700000000) {        /* NTP pas encore synchronisé */
     trace("  heure inconnue, on garde tout pour le tour suivant");
-    client->disconnect(); BLEDevice::deleteClient(client); return;
+    clientBLE->disconnect(); return;
   }
 
   uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
@@ -368,7 +379,7 @@ static void traiter(const SondeVue& vue) {
 
   /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
      serveur efface dans la sonde des relevés que personne n'a reçus. */
-  if (code >= 200 && code < 300 && client->isConnected()) {
+  if (code >= 200 && code < 300 && clientBLE->isConnected()) {
     uint16_t jusqua = premierIndex + aEnvoyer - 1;
     uint8_t acquit[3] = { 0x03, (uint8_t)(jusqua & 0xFF), (uint8_t)(jusqua >> 8) };
     cCommande->writeValue(acquit, sizeof(acquit), true);
@@ -378,8 +389,7 @@ static void traiter(const SondeVue& vue) {
     trace("  non acquitté : la sonde garde tout");
   }
 
-  client->disconnect();
-  BLEDevice::deleteClient(client);
+  clientBLE->disconnect();
 }
 
 /* ============ Réseau ============ */
@@ -417,6 +427,7 @@ void setup() {
   assurerWifi();
 
   BLEDevice::init("");
+  clientBLE = BLEDevice::createClient();
   /* 517 octets : vingt relevés par paquet au lieu de deux. Sur une sonde
      qui en a cinq cents en réserve, c'est la différence entre dix secondes
      et deux minutes de déversement. */
