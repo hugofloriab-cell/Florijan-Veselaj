@@ -1,0 +1,455 @@
+/* passerelle.ino — le ramasseur permanent de HACCP Pocket.
+ *
+ * Carte   : ESP32 classique (DevKit, WROOM-32), branchée au secteur.
+ * Rôle    : écouter toutes les sondes en Bluetooth, vider leur mémoire,
+ *           et pousser les relevés vers le relais en Wi-Fi.
+ *
+ * Protocole des sondes : ../../Docs/PROTOCOLE-BLE-v2.md
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * POURQUOI CETTE BOÎTE EXISTE
+ * ─────────────────────────────────────────────────────────────────────────
+ *
+ * Le téléphone du cuisinier était le ramasseur. C'était une erreur : il
+ * quitte le bâtiment le soir, on le ferme d'un geste, et iOS décide seul
+ * quand lui laisser la radio. Un registre qui ne se remplit que « si
+ * quelqu'un passe à portée » n'est pas un registre automatique.
+ *
+ * Cette carte, elle, ne bouge pas et ne dort jamais. Le registre se remplit
+ * la nuit, le dimanche, pendant les vacances. L'application devient un
+ * lecteur : elle affiche ce que le serveur sait déjà.
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * LA CHAÎNE DE GARDE
+ * ─────────────────────────────────────────────────────────────────────────
+ *
+ * Une sonde garde ses relevés jusqu'à l'acquittement. Cette passerelle
+ * n'acquitte qu'après un 2xx du serveur, et le serveur ne répond 2xx
+ * qu'une fois sa transaction écrite.
+ *
+ * ORDRE À NE JAMAIS INVERSER : lire, envoyer, ATTENDRE LA RÉPONSE,
+ * acquitter. Acquitter avant d'avoir la réponse, c'est effacer dans la
+ * sonde des relevés que personne n'a reçus — et un trou dans un registre
+ * réglementaire ne se rattrape pas.
+ *
+ * Couper le courant n'importe où dans cette séquence ne perd rien : au pire
+ * un lot part deux fois, et le serveur écarte le doublon.
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * L'HEURE
+ * ─────────────────────────────────────────────────────────────────────────
+ *
+ * Les sondes ne savent pas quel jour on est : elles comptent les secondes
+ * depuis leur mise sous tension. La passerelle, elle, a le réseau et donc
+ * l'heure NTP. Elle date chaque relevé par soustraction :
+ *
+ *     date = maintenant − (tics de la sonde maintenant − tics du relevé)
+ *
+ * Aucune dérive ne s'accumule, et il n'y a aucune horloge à régler dans les
+ * sondes.
+ */
+
+#include "config.h"
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
+
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+#include <BLEClient.h>
+
+/* ============ Protocole des sondes ============ */
+
+static BLEUUID UUID_SERVICE   ("e9ea0001-6d2c-4f8b-9a35-0b7c1d4e5f60");
+static BLEUUID UUID_ETAT      ("e9ea0002-6d2c-4f8b-9a35-0b7c1d4e5f60");
+static BLEUUID UUID_HISTORIQUE("e9ea0003-6d2c-4f8b-9a35-0b7c1d4e5f60");
+static BLEUUID UUID_COMMANDE  ("e9ea0004-6d2c-4f8b-9a35-0b7c1d4e5f60");
+
+#define TEMPERATURE_INVALIDE ((int16_t)0x8000)
+#define HUMIDITE_INVALIDE    ((uint16_t)0xFFFF)
+
+#define MAX_RELEVES 160          /* par connexion ; au-delà, tour suivant */
+
+/*  L'API de balayage a changé entre les cœurs Arduino 2.x et 3.x : ce qui
+ *  était rendu par valeur l'est par pointeur. Deux macros suffisent à
+ *  couvrir les deux, et c'est préférable à un code qui ne compile que chez
+ *  celui qui l'a écrit.
+ */
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  #define RESULTATS_DU_SCAN(scan)   (*(scan)->getResults())
+  #define SONDE_DU_SCAN(res, i)     (*(res).getDevice(i))
+#else
+  #define RESULTATS_DU_SCAN(scan)   ((scan)->getResults())
+  #define SONDE_DU_SCAN(res, i)     ((res).getDevice(i))
+#endif
+
+#if TRACE
+  #define trace(...) do { Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
+#else
+  #define trace(...) do {} while (0)
+#endif
+
+/* ============ Ce qu'on ramasse ============ */
+
+struct Releve {
+  uint32_t tics;
+  int16_t  centi;
+  uint16_t humidite;
+  uint8_t  pile;
+  uint8_t  drapeaux;
+  bool     avecHumidite;
+};
+
+/*  Ce qu'on retient d'un balayage : une adresse et un nom, rien de plus.
+ *
+ *  Pas de `BLEAdvertisedDevice` conservé : cet objet appartient à la pile
+ *  BLE, sa durée de vie change d'une version du cœur à l'autre, et on se
+ *  reconnecte très bien par adresse.
+ */
+#define MAX_SONDES 8
+
+struct SondeVue {
+  /*  Un pointeur, et non un `BLEAddress` directement : selon la version du
+   *  cœur, cette classe n'a pas de constructeur par défaut, et un tableau
+   *  statique en exigerait un. Le constructeur de copie, lui, existe
+   *  partout. */
+  BLEAddress* adresse;
+  char        nom[20];
+  uint16_t    attente;
+};
+
+static SondeVue trouvees[MAX_SONDES];
+static uint8_t  nbTrouvees = 0;
+
+/* Le déversement en cours. Variables globales parce que la notification
+   BLE arrive dans un rappel qui ne peut rien rendre. */
+static Releve  tampon[MAX_RELEVES];
+static uint16_t nbRecus = 0;
+static uint16_t premierIndex = 0;
+static bool     deversementFini = false;
+
+/* ============ Petit-boutiste ============ */
+
+static uint16_t lireU16(const uint8_t* p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t lireU32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* ============ Balayage ============ */
+
+/*  Parcourt ce que le balayage a vu et retient les sondes qui ont quelque
+ *  chose à donner.
+ *
+ *  Une sonde dont le compteur d'attente est à zéro est ignorée : la
+ *  réveiller pour rien coûte plus cher, en énergie de SA batterie, que
+ *  tout le reste de son cycle.
+ */
+static void oublierSondes() {
+  for (uint8_t i = 0; i < nbTrouvees; i++) {
+    delete trouvees[i].adresse;
+    trouvees[i].adresse = nullptr;
+  }
+  nbTrouvees = 0;
+}
+
+static void retenirSondes(BLEScan* scan) {
+  oublierSondes();
+  auto resultats = RESULTATS_DU_SCAN(scan);
+  int total = resultats.getCount();
+
+  for (int i = 0; i < total && nbTrouvees < MAX_SONDES; i++) {
+    BLEAdvertisedDevice device = SONDE_DU_SCAN(resultats, i);
+
+    if (!device.haveServiceUUID() || !device.isAdvertisingService(UUID_SERVICE)) continue;
+    if (!device.haveManufacturerData()) continue;
+
+    auto brut = device.getManufacturerData();
+    if (brut.length() < 9) continue;
+    const uint8_t* d = (const uint8_t*)brut.c_str();
+    if (d[0] != 0xFF || d[1] != 0xFF) continue;
+
+    uint16_t attente = lireU16(d + 6);
+    if (attente == 0) continue;
+
+    SondeVue& vue = trouvees[nbTrouvees++];
+    vue.adresse = new BLEAddress(device.getAddress());
+    vue.attente = attente;
+
+    auto nom = device.getName();
+    if (nom.length() == 0) {
+      snprintf(vue.nom, sizeof(vue.nom), "%s", vue.adresse->toString().c_str());
+    } else {
+      snprintf(vue.nom, sizeof(vue.nom), "%s", nom.c_str());
+    }
+
+    trace("vue %s, %u relevés en attente", vue.nom, (unsigned)attente);
+  }
+}
+
+/* ============ Notification d'historique ============ */
+
+static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
+                          size_t longueur, bool) {
+  if (longueur < 4) return;
+
+  uint16_t debut = lireU16(donnees);
+  uint16_t combien = lireU16(donnees + 2);
+
+  if (combien == 0) {                    /* paquet vide : c'est fini */
+    deversementFini = true;
+    return;
+  }
+
+  /* Le pas se déduit du paquet : 8 octets sans humidité, 10 avec. La
+     passerelle n'a donc rien à savoir de la version de la sonde. */
+  uint8_t pas = (uint8_t)((longueur - 4) / combien);
+  if (pas < 8) return;
+
+  if (nbRecus == 0) premierIndex = debut;
+
+  for (uint16_t k = 0; k < combien && nbRecus < MAX_RELEVES; k++) {
+    const uint8_t* c = donnees + 4 + k * pas;
+    Releve& r = tampon[nbRecus++];
+    r.tics         = lireU32(c);
+    r.centi        = (int16_t)lireU16(c + 4);
+    r.pile         = c[6];
+    r.drapeaux     = c[7];
+    r.avecHumidite = (pas >= 10);
+    r.humidite     = r.avecHumidite ? lireU16(c + 8) : HUMIDITE_INVALIDE;
+  }
+}
+
+/* ============ Envoi au relais ============ */
+
+/* Rend le code HTTP, ou 0 si la requête n'a pas abouti.
+   Zéro n'est pas un échec du serveur : c'est un échec du réseau, et dans
+   les deux cas on n'acquitte pas. */
+static int pousser(const char* nomSonde, uint32_t ticsCourants,
+                   uint16_t combien, time_t maintenant) {
+  String corps;
+  corps.reserve(128 + combien * 110);
+  corps  = "{\"passerelle\":\"" NOM_PASSERELLE "\",\"sondes\":[{\"sonde\":\"";
+  corps += nomSonde;
+  corps += "\",\"releves\":[";
+
+  for (uint16_t i = 0; i < combien; i++) {
+    const Releve& r = tampon[i];
+
+    /* L'âge du relevé, puis sa date. Les tics de la sonde peuvent être
+       inférieurs aux siens d'un redémarrage : on borne à zéro plutôt que
+       de dater un relevé dans le futur. */
+    uint32_t age = (ticsCourants > r.tics) ? (ticsCourants - r.tics) : 0;
+    time_t quand = maintenant - (time_t)age;
+
+    char iso[25];
+    struct tm utc;
+    gmtime_r(&quand, &utc);
+    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &utc);
+
+    if (i) corps += ",";
+    corps += "{\"mesure_a\":\"";
+    corps += iso;
+    corps += "\",\"centi\":";
+    /* `null` et jamais 0 : zéro degré est une température parfaitement
+       plausible dans une chambre froide. */
+    if (r.centi == TEMPERATURE_INVALIDE) corps += "null";
+    else                                 corps += String(r.centi);
+    corps += ",\"humidite\":";
+    if (!r.avecHumidite || r.humidite == HUMIDITE_INVALIDE) corps += "null";
+    else                                                    corps += String(r.humidite);
+    corps += ",\"pile\":";
+    corps += String(r.pile);
+    corps += ",\"drapeaux\":";
+    corps += String(r.drapeaux);
+    corps += "}";
+  }
+  corps += "]}]}";
+
+  HTTPClient http;
+  bool ouvert;
+
+#if VERIFIER_CERTIFICAT
+  WiFiClientSecure client;
+  client.setCACert(CERTIFICAT_RACINE);
+  ouvert = http.begin(client, SERVEUR_URL);
+#else
+  static WiFiClientSecure clientLache;
+  clientLache.setInsecure();
+  ouvert = (String(SERVEUR_URL).startsWith("https"))
+         ? http.begin(clientLache, SERVEUR_URL)
+         : http.begin(SERVEUR_URL);
+#endif
+
+  if (!ouvert) { trace("  ouverture HTTP impossible"); return 0; }
+
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " SERVEUR_JETON);
+
+  int code = http.POST(corps);
+  if (code <= 0) trace("  envoi échoué : %s", http.errorToString(code).c_str());
+  http.end();
+  return code;
+}
+
+/* ============ Une sonde, du début à la fin ============ */
+
+static void traiter(const SondeVue& vue) {
+  trace("→ %s", vue.nom);
+
+  nbRecus = 0;
+  premierIndex = 0;
+  deversementFini = false;
+
+  BLEClient* client = BLEDevice::createClient();
+  if (!client->connect(*vue.adresse)) {
+    trace("  connexion refusée");
+    BLEDevice::deleteClient(client);
+    return;
+  }
+
+  BLERemoteService* service = client->getService(UUID_SERVICE);
+  if (!service) { trace("  service absent"); client->disconnect();
+                  BLEDevice::deleteClient(client); return; }
+
+  BLERemoteCharacteristic* cEtat      = service->getCharacteristic(UUID_ETAT);
+  BLERemoteCharacteristic* cHisto     = service->getCharacteristic(UUID_HISTORIQUE);
+  BLERemoteCharacteristic* cCommande  = service->getCharacteristic(UUID_COMMANDE);
+  if (!cEtat || !cHisto || !cCommande) {
+    trace("  caractéristiques incomplètes");
+    client->disconnect(); BLEDevice::deleteClient(client); return;
+  }
+
+  /* L'état d'abord : il porte les tics courants, sans lesquels aucun
+     relevé ne peut être daté. */
+  auto etat = cEtat->readValue();
+  if (etat.length() < 20) {
+    trace("  état illisible");
+    client->disconnect(); BLEDevice::deleteClient(client); return;
+  }
+  const uint8_t* e = (const uint8_t*)etat.c_str();
+  uint16_t attente      = lireU16(e + 8);
+  uint32_t ticsCourants = lireU32(e + 10);
+
+  if (attente == 0) {
+    trace("  rien à prendre");
+    client->disconnect(); BLEDevice::deleteClient(client); return;
+  }
+
+  cHisto->registerForNotify(surHistorique);
+
+  uint8_t ordre[3] = { 0x02, 0x00, 0x00 };          /* déverser depuis 0 */
+  cCommande->writeValue(ordre, sizeof(ordre), true);
+
+  uint32_t limite = millis() + 15000;
+  while (!deversementFini && millis() < limite && client->isConnected()) delay(20);
+
+  if (nbRecus == 0) {
+    trace("  rien reçu");
+    client->disconnect(); BLEDevice::deleteClient(client); return;
+  }
+
+  /* L'heure réelle, prise maintenant : plus on attend entre la lecture des
+     tics et ce relevé d'horloge, plus les dates glissent. */
+  time_t maintenant = time(nullptr);
+  if (maintenant < 1700000000) {        /* NTP pas encore synchronisé */
+    trace("  heure inconnue, on garde tout pour le tour suivant");
+    client->disconnect(); BLEDevice::deleteClient(client); return;
+  }
+
+  uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
+  int code = pousser(vue.nom, ticsCourants, aEnvoyer, maintenant);
+  trace("  %u relevés envoyés, code %d", (unsigned)aEnvoyer, code);
+
+  /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
+     serveur efface dans la sonde des relevés que personne n'a reçus. */
+  if (code >= 200 && code < 300 && client->isConnected()) {
+    uint16_t jusqua = premierIndex + aEnvoyer - 1;
+    uint8_t acquit[3] = { 0x03, (uint8_t)(jusqua & 0xFF), (uint8_t)(jusqua >> 8) };
+    cCommande->writeValue(acquit, sizeof(acquit), true);
+    trace("  acquitté jusqu'à %u", (unsigned)jusqua);
+    delay(50);                          /* laisse la sonde écrire */
+  } else {
+    trace("  non acquitté : la sonde garde tout");
+  }
+
+  client->disconnect();
+  BLEDevice::deleteClient(client);
+}
+
+/* ============ Réseau ============ */
+
+static void assurerWifi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  trace("Wi-Fi : connexion à %s", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);                 /* une passerelle au secteur ne dort pas */
+  WiFi.begin(WIFI_SSID, WIFI_MDP);
+
+  uint32_t limite = millis() + 20000;
+  while (WiFi.status() != WL_CONNECTED && millis() < limite) delay(250);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    trace("Wi-Fi : %s", WiFi.localIP().toString().c_str());
+    /* Heure d'été comprise : la règle européenne, pas un décalage figé.
+       On stocke en UTC de toute façon, mais une trace lisible aide. */
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+  } else {
+    trace("Wi-Fi : échec, nouvelle tentative au prochain tour");
+  }
+}
+
+/* ============ Programme ============ */
+
+void setup() {
+#if TRACE
+  Serial.begin(115200);
+  delay(200);
+#endif
+  trace("\npasserelle %s", NOM_PASSERELLE);
+
+  assurerWifi();
+
+  BLEDevice::init("");
+  /* 517 octets : vingt relevés par paquet au lieu de deux. Sur une sonde
+     qui en a cinq cents en réserve, c'est la différence entre dix secondes
+     et deux minutes de déversement. */
+  BLEDevice::setMTU(517);
+}
+
+void loop() {
+  assurerWifi();
+
+  BLEScan* scan = BLEDevice::getScan();
+  /* Balayage ACTIF, et c'est indispensable : les données constructeur
+     voyagent dans la réponse au scan, pas dans l'annonce. En passif, on ne
+     saurait jamais combien de relevés attendent. */
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(99);
+  scan->start(DUREE_BALAYAGE_S, false);
+
+  retenirSondes(scan);
+
+  scan->stop();
+  scan->clearResults();   /* libère les objets de la pile BLE ; les nôtres
+                             sont des copies, ils survivent */
+
+  if (nbTrouvees == 0) {
+    trace("aucune sonde avec des relevés en attente");
+  } else {
+    /* Une sonde à la fois : les deux radios de l'ESP32 partagent une
+       antenne, et parler en Wi-Fi pendant qu'on écoute en Bluetooth fait
+       chuter les deux. */
+    for (uint8_t i = 0; i < nbTrouvees; i++) traiter(trouvees[i]);
+  }
+
+  oublierSondes();
+  delay(PAUSE_ENTRE_TOURS_S * 1000UL);
+}
