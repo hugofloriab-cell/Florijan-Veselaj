@@ -149,6 +149,23 @@ final class ProbeBluetooth: NSObject {
     @ObservationIgnored private var session: SyncSession?
     @ObservationIgnored private var lastSync: [String: Date] = [:]
 
+    /// Le garde-fou de la connexion.
+    ///
+    /// `CBCentralManager.connect()` N'A PAS DE DÉLAI D'EXPIRATION : iOS
+    /// retente indéfiniment, sans jamais rappeler. Si la sonde se rendort
+    /// pendant qu'on l'appelle — ce qui arrive forcément, sa fenêtre radio
+    /// ne dure que quelques secondes — ni `didConnect` ni `didFailToConnect`
+    /// ne se déclenchent, et la session reste ouverte pour toujours. Tout
+    /// s'arrête alors : la synchronisation automatique, le bouton, un
+    /// nouvel appairage, puisque chacun exige `session == nil`.
+    @ObservationIgnored private var connectionTimeout: Task<Void, Never>?
+
+    /// Au-delà, on considère que la sonde s'est rendormie.
+    ///
+    /// Quinze secondes : une fenêtre d'annonce en dure quinze aussi, donc
+    /// une sonde qui ne répond pas dans ce délai ne répondra plus.
+    private static let connectionDeadline: Duration = .seconds(15)
+
     /// Dernier identifiant CoreBluetooth vu pour chaque sonde, et quand.
     ///
     /// Une sonde ne se laisse joindre que pendant sa fenêtre radio. Savoir
@@ -193,6 +210,22 @@ final class ProbeBluetooth: NSObject {
             queue: .main,
             options: [CBCentralManagerOptionShowPowerAlertKey: false]
         )
+    }
+
+    /// Coupe les liaisons que le système croit encore ouvertes.
+    ///
+    /// Quand l'application est tuée alors qu'elle est connectée — un
+    /// `SIGKILL` du débogueur, par exemple — iOS peut garder le lien
+    /// ouvert à son niveau. Or une sonde connectée n'annonce plus rien :
+    /// elle devient introuvable, pour elle-même comme pour nous, sans que
+    /// rien ne l'explique. On fait donc le ménage à chaque démarrage.
+    private func releaseStaleLinks() {
+        guard let central else { return }
+        for peripheral in central.retrieveConnectedPeripherals(
+            withServices: [ProbeProtocol.service]
+        ) {
+            central.cancelPeripheralConnection(peripheral)
+        }
     }
 
     // MARK: - Écoute
@@ -302,6 +335,8 @@ final class ProbeBluetooth: NSObject {
     }
 
     func cancel() {
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
         if let session { central?.cancelPeripheralConnection(session.peripheral) }
         session = nil
         syncingSerial = nil
@@ -331,9 +366,32 @@ final class ProbeBluetooth: NSObject {
 
         peripheral.delegate = self
         central.connect(peripheral)
+        armTimeout()
+    }
+
+    private func armTimeout() {
+        connectionTimeout?.cancel()
+        connectionTimeout = Task { [weak self] in
+            try? await Task.sleep(for: Self.connectionDeadline)
+            guard !Task.isCancelled else { return }
+            self?.abandonConnection()
+        }
+    }
+
+    /// Abandonne une connexion qui n'aboutira pas, et rend la main.
+    private func abandonConnection() {
+        guard let session else { return }
+        central?.cancelPeripheralConnection(session.peripheral)
+        let serial = session.serial
+        self.session = nil
+        syncingSerial = nil
+        syncStatus = "\(serial) s'est rendormie. Repassez l'aimant et réessayez."
+        applyScan()
     }
 
     private func finish(_ message: String?) {
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
         if let session { central?.cancelPeripheralConnection(session.peripheral) }
         session = nil
         syncingSerial = nil
@@ -349,6 +407,7 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
         switch central.state {
         case .poweredOn:
             availability = .ready
+            releaseStaleLinks()
             applyScan()
         case .unauthorized: availability = .unauthorized
         case .poweredOff:   availability = .off
@@ -437,6 +496,10 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        // Connectée : le minuteur a fait son office. Le déversement, lui,
+        // a ses propres garde-fous côté sonde.
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
         syncStatus = "Lecture…"
         peripheral.discoverServices([ProbeProtocol.service])
     }
@@ -456,6 +519,8 @@ extension ProbeBluetooth: CBCentralManagerDelegate {
     ) {
         // Une déconnexion en plein déversement n'a rien perdu : faute
         // d'acquittement, la sonde garde tout et on recommencera.
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
         if session != nil { syncStatus = "Interrompu, la sonde a tout gardé." }
         session = nil
         syncingSerial = nil
