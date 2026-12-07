@@ -188,10 +188,16 @@ static void oublierSondes() {
   nbTrouvees = 0;
 }
 
+static uint8_t sondesVues    = 0;   /* sondes HACCP reconnues au dernier tour,
+                                       y compris celles qui n'ont rien à donner */
+static int     appareilsVus  = 0;   /* tout ce que la radio a entendu, HACCP ou non */
+
 static void retenirSondes(BLEScan* scan) {
   oublierSondes();
+  sondesVues = 0;
   auto resultats = RESULTATS_DU_SCAN(scan);
   int total = resultats.getCount();
+  appareilsVus = total;
 
   for (int i = 0; i < total && nbTrouvees < MAX_SONDES; i++) {
     BLEAdvertisedDevice device = versDevice(resultats.getDevice(i));
@@ -203,6 +209,8 @@ static void retenirSondes(BLEScan* scan) {
     if (brut.length() < 9) continue;
     const uint8_t* d = (const uint8_t*)brut.c_str();
     if (d[0] != 0xFF || d[1] != 0xFF) continue;
+
+    sondesVues++;
 
     uint16_t attente = lireU16(d + 6);
     if (attente == 0) continue;
@@ -412,8 +420,60 @@ static void traiter(const SondeVue& vue) {
 
 /* ============ Réseau ============ */
 
+/*  Ce que la radio voit vraiment.
+ *
+ *  Au bout de trois échecs, cesser de deviner. Deux causes couvrent
+ *  presque tous les cas, et elles ne se soignent pas pareil :
+ *  le réseau n'est pas visible (nom mal écrit, ou borne en 5 GHz — la
+ *  radio de l'ESP32 ne connaît que le 2,4 GHz), ou il est visible et
+ *  c'est le mot de passe. Un balayage tranche en dix secondes.
+ */
+static void diagnosticWifi() {
+  trace("Wi-Fi : balayage des réseaux visibles…");
+  WiFi.disconnect(true, true);
+  delay(200);
+
+  int n = WiFi.scanNetworks();
+  bool trouve = false;
+
+  for (int i = 0; i < n; i++) {
+    bool cest = (WiFi.SSID(i) == String(WIFI_SSID));
+    if (cest) trouve = true;
+    trace("  %s%-26s %4d dBm  canal %2d",
+          cest ? "→ " : "  ", WiFi.SSID(i).c_str(),
+          (int)WiFi.RSSI(i), WiFi.channel(i));
+  }
+  WiFi.scanDelete();
+
+  if (n == 0) {
+    trace("  aucun réseau du tout : antenne ou alimentation.");
+  } else if (!trouve) {
+    trace("  « %s » absent de la liste.", WIFI_SSID);
+    trace("  → nom exact (majuscules comprises) ? borne en 5 GHz ?");
+    trace("    l'ESP32 ne voit que le 2,4 GHz.");
+  } else {
+    trace("  « %s » est bien là. C'est donc le mot de passe.", WIFI_SSID);
+  }
+}
+
+static uint8_t echecsWifi = 0;
+
 static void assurerWifi() {
   if (WiFi.status() == WL_CONNECTED) return;
+
+  /*  Repartir d'un état propre, et c'est le cœur du problème.
+   *
+   *  Un deuxième WiFi.begin() lancé pendant que la pile est encore « en
+   *  train de se connecter » est refusé net :
+   *
+   *      E wifi:sta is connecting, cannot set config
+   *
+   *  La tentative suivante n'a alors même pas lieu : on attend vingt
+   *  secondes pour rien, indéfiniment. Il faut couper avant de relancer.
+   */
+  WiFi.persistent(false);               /* ne pas user la flash à chaque essai */
+  WiFi.disconnect(true, true);
+  delay(200);
 
   trace("Wi-Fi : connexion à %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -424,13 +484,21 @@ static void assurerWifi() {
   while (WiFi.status() != WL_CONNECTED && millis() < limite) delay(250);
 
   if (WiFi.status() == WL_CONNECTED) {
-    trace("Wi-Fi : %s", WiFi.localIP().toString().c_str());
+    echecsWifi = 0;
+    trace("Wi-Fi : %s  (canal %d, %d dBm)",
+          WiFi.localIP().toString().c_str(), WiFi.channel(), (int)WiFi.RSSI());
     /* Heure d'été comprise : la règle européenne, pas un décalage figé.
        On stocke en UTC de toute façon, mais une trace lisible aide. */
     configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
-  } else {
-    trace("Wi-Fi : échec, nouvelle tentative au prochain tour");
+    return;
   }
+
+  /* 1 = réseau introuvable, 4 = refus d'association (souvent le mot de
+     passe), 5 = lien perdu, 6 = déconnecté. */
+  trace("Wi-Fi : échec (statut %d), nouvelle tentative au prochain tour",
+        (int)WiFi.status());
+
+  if (++echecsWifi == 3) diagnosticWifi();
 }
 
 /* ============ Programme ============ */
@@ -471,7 +539,12 @@ void loop() {
                              sont des copies, ils survivent */
 
   if (nbTrouvees == 0) {
-    trace("aucune sonde avec des relevés en attente");
+    /*  Deux silences très différents, et les confondre fait perdre une
+     *  soirée : « je n'entends aucune sonde » n'a rien à voir avec
+     *  « j'en entends une, elle n'a rien à donner ». */
+    if (sondesVues == 0) trace("aucune sonde entendue (%d appareils BLE alentour)", appareilsVus);
+    else                 trace("%u sonde(s) entendue(s), aucune n'a de relevé en attente",
+                               (unsigned)sondesVues);
   } else {
     /* Une sonde à la fois : les deux radios de l'ESP32 partagent une
        antenne, et parler en Wi-Fi pendant qu'on écoute en Bluetooth fait
