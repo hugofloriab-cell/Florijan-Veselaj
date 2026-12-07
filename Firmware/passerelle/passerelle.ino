@@ -287,9 +287,9 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   bool ouvert;
 
 #if VERIFIER_CERTIFICAT
-  WiFiClientSecure clientBLE;
-  clientBLE.setCACert(CERTIFICAT_RACINE);
-  ouvert = http.begin(clientBLE, SERVEUR_URL);
+  WiFiClientSecure clientTls;
+  clientTls.setCACert(CERTIFICAT_RACINE);
+  ouvert = http.begin(clientTls, SERVEUR_URL);
 #else
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
