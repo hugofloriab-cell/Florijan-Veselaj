@@ -88,8 +88,17 @@ static BLEUUID UUID_COMMANDE  ("e9ea0004-6d2c-4f8b-9a35-0b7c1d4e5f60");
   #define RESULTATS_DU_SCAN(scan)   ((scan)->getResults())
 #endif
 
-static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice  d) { return d; }
-static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice* d) { return *d; }
+/*  Déclarations anticipées.
+ *
+ *  L'IDE Arduino fabrique tout seul les prototypes des fonctions du
+ *  croquis et les colle juste avant la première fonction du fichier. Si
+ *  une fonction prend un `const SondeVue&` et que la structure est
+ *  définie plus bas, le prototype arrive avant elle : « does not name a
+ *  type ». Nommer les structures ici suffit — une référence n'a pas
+ *  besoin du détail de la structure, seulement de son nom.
+ */
+struct Releve;
+struct SondeVue;
 
 #if TRACE
   #define trace(...) do { Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
@@ -145,6 +154,15 @@ static Releve  tampon[MAX_RELEVES];
 static uint16_t nbRecus = 0;
 static uint16_t premierIndex = 0;
 static bool     deversementFini = false;
+
+/*  Les deux formes de `getResults()` selon la version du cœur.
+ *
+ *  Définies ici, et non plus haut : la première fonction du fichier est
+ *  le point où l'IDE insère ses prototypes, et on le veut après les
+ *  structures.
+ */
+static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice  d) { return d; }
+static inline BLEAdvertisedDevice versDevice(BLEAdvertisedDevice* d) { return *d; }
 
 /* ============ Petit-boutiste ============ */
 
