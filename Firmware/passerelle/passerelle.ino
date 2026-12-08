@@ -131,6 +131,11 @@ struct SondeVue {
    *  statique en exigerait un. Le constructeur de copie, lui, existe
    *  partout. */
   BLEAddress* adresse;
+  /*  Le type d'adresse voyage avec l'annonce, et il faut le rendre tel
+   *  quel. Une sonde qui s'annonce en adresse aléatoire statique et qu'on
+   *  rappelle en « publique » ne répond pas : la pile cherche un appareil
+   *  qui n'existe pas, et rend « connexion refusée » sans plus. */
+  esp_ble_addr_type_t typeAdresse;
   char        nom[20];
   uint16_t    attente;
 };
@@ -246,6 +251,7 @@ static void retenirSondes(BLEScan* scan) {
 
     SondeVue& vue = trouvees[nbTrouvees++];
     vue.adresse = new BLEAddress(device.getAddress());
+    vue.typeAdresse = device.getAddressType();
     vue.attente = attente;
 
     auto nom = device.getName();
@@ -387,8 +393,26 @@ static void traiter(const SondeVue& vue) {
   premierIndex = 0;
   deversementFini = false;
 
-  if (!clientBLE->connect(*vue.adresse)) {
-    trace("  connexion refusée");
+  /*  Trois tentatives, pas une.
+   *
+   *  Une sonde sur pile n'écoute pas en permanence : entre le moment où
+   *  son annonce est entendue et celui où on la rappelle, elle a pu
+   *  refermer sa fenêtre. Et une sonde ESP32 n'accepte qu'un seul
+   *  correspondant : si un téléphone tient encore le lien, le premier
+   *  essai échoue et le suivant passe dès qu'il lâche.
+   */
+  bool relie = false;
+  for (uint8_t essai = 1; essai <= 3 && !relie; essai++) {
+    relie = clientBLE->connect(*vue.adresse, vue.typeAdresse);
+    if (!relie) {
+      trace("  connexion refusée (essai %u/3)", essai);
+      clientBLE->disconnect();     /* nettoie un lien à moitié ouvert */
+      delay(600);
+    }
+  }
+  if (!relie) {
+    trace("  abandon : la sonde n'accepte pas le lien");
+    trace("  (un téléphone connecté dessus ? coupez son Bluetooth)");
     return;
   }
 
@@ -513,7 +537,10 @@ static void assurerWifi() {
    *  secondes pour rien, indéfiniment. Il faut couper avant de relancer.
    */
   WiFi.persistent(false);               /* ne pas user la flash à chaque essai */
-  WiFi.disconnect(true, true);
+  /*  Couper la liaison, pas la radio. `disconnect(true, …)` éteint le
+   *  module ; le rallumer pendant que le BLE travaille coûte plusieurs
+   *  secondes et fait échouer la reconnexion sur une antenne partagée. */
+  WiFi.disconnect(false, false);
   delay(200);
 
   trace("Wi-Fi : connexion à %s", WIFI_SSID);
