@@ -202,13 +202,42 @@ static void retenirSondes(BLEScan* scan) {
   for (int i = 0; i < total && nbTrouvees < MAX_SONDES; i++) {
     BLEAdvertisedDevice device = versDevice(resultats.getDevice(i));
 
-    if (!device.haveServiceUUID() || !device.isAdvertisingService(UUID_SERVICE)) continue;
-    if (!device.haveManufacturerData()) continue;
+    /*  Un appareil qui s'appelle HACCP-… et qu'on écarte quand même, c'est
+     *  exactement le cas qu'il faut voir passer. Sans cette trace, « aucune
+     *  sonde entendue » couvre aussi bien une sonde éteinte qu'une sonde
+     *  bien présente que le filtre rejette — et on cherche dans le noir.
+     */
+    auto nomBrut = device.getName();
+    bool ressemble = (nomBrut.length() >= 5 &&
+                      strncmp(nomBrut.c_str(), "HACCP", 5) == 0);
+
+    if (!device.haveServiceUUID()) {
+      if (ressemble) trace("  %s écarté : aucun UUID de service annoncé", nomBrut.c_str());
+      continue;
+    }
+    if (!device.isAdvertisingService(UUID_SERVICE)) {
+      if (ressemble) trace("  %s écarté : UUID de service inattendu (%s)",
+                           nomBrut.c_str(), device.getServiceUUID().toString().c_str());
+      continue;
+    }
+    if (!device.haveManufacturerData()) {
+      if (ressemble) trace("  %s écarté : pas de données constructeur "
+                           "(balayage passif ? réponse au scan perdue ?)", nomBrut.c_str());
+      continue;
+    }
 
     auto brut = device.getManufacturerData();
-    if (brut.length() < 9) continue;
+    if (brut.length() < 9) {
+      if (ressemble) trace("  %s écarté : %u octets constructeur, 9 attendus",
+                           nomBrut.c_str(), (unsigned)brut.length());
+      continue;
+    }
     const uint8_t* d = (const uint8_t*)brut.c_str();
-    if (d[0] != 0xFF || d[1] != 0xFF) continue;
+    if (d[0] != 0xFF || d[1] != 0xFF) {
+      if (ressemble) trace("  %s écarté : identifiant fabricant %02X%02X, FFFF attendu",
+                           nomBrut.c_str(), d[1], d[0]);
+      continue;
+    }
 
     sondesVues++;
 
@@ -227,6 +256,18 @@ static void retenirSondes(BLEScan* scan) {
     }
 
     trace("vue %s, %u relevés en attente", vue.nom, (unsigned)attente);
+  }
+
+  /*  Rien du tout : on montre ce que la radio a entendu. Un appareil qui
+   *  porte un nom est identifiable à l'œil ; s'il n'y a que des anonymes,
+   *  c'est que la sonde n'émet pas. */
+  if (sondesVues == 0 && total > 0) {
+    for (int i = 0; i < total; i++) {
+      BLEAdvertisedDevice device = versDevice(resultats.getDevice(i));
+      auto nom = device.getName();
+      if (nom.length() == 0) continue;
+      trace("  entendu : %-20s %4d dBm", nom.c_str(), device.getRSSI());
+    }
   }
 }
 
