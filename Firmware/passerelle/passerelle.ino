@@ -565,7 +565,30 @@ static void assurerWifi() {
           WiFi.localIP().toString().c_str(), WiFi.channel(), (int)WiFi.RSSI());
     /* Heure d'été comprise : la règle européenne, pas un décalage figé.
        On stocke en UTC de toute façon, mais une trace lisible aide. */
-    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3",
+                 "fr.pool.ntp.org", "pool.ntp.org", "time.google.com");
+
+    /*  Et on l'attend.
+     *
+     *  Sans heure, la passerelle refuse de dater les relevés — à raison :
+     *  un registre sanitaire avec de fausses dates ne vaut rien, et mieux
+     *  vaut garder les relevés dans la sonde que les horodater au hasard.
+     *  Mais demander l'heure sans jamais l'attendre, c'est se condamner à
+     *  ce refus indéfiniment. Dix secondes suffisent largement.
+     */
+    uint32_t finNtp = millis() + 10000;
+    while (time(nullptr) < 1700000000 && millis() < finNtp) delay(250);
+
+    time_t t = time(nullptr);
+    if (t < 1700000000) {
+      trace("NTP : pas de réponse, on réessaiera (les relevés attendent)");
+    } else {
+      struct tm local;
+      localtime_r(&t, &local);
+      char quand[32];
+      strftime(quand, sizeof(quand), "%d/%m/%Y %H:%M:%S", &local);
+      trace("heure : %s", quand);
+    }
     return;
   }
 
