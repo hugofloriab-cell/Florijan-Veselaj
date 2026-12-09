@@ -28,8 +28,12 @@
 
 /* Durée d'un balayage Bluetooth, en secondes. La passerelle est au secteur :
    elle peut écouter en continu, mais un balayage borné laisse le temps de
-   traiter les sondes trouvées avant de recommencer. */
-#define DUREE_BALAYAGE_S 10
+   traiter les sondes trouvées avant de recommencer.
+
+   Court, et c'est voulu : une sonde sur pile n'écoute que quelques
+   secondes après son réveil. Balayer dix secondes puis rappeler, c'est
+   souvent rappeler quelqu'un qui est déjà reparti. */
+#define DUREE_BALAYAGE_S 4
 
 /* Pause entre deux tours, en secondes. Une sonde en mode normal annonce
    toutes les trente minutes ; inutile de tourner plus vite qu'elle. */

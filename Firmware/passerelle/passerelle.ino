@@ -264,7 +264,12 @@ static void retenirSondes(BLEScan* scan) {
       snprintf(vue.nom, sizeof(vue.nom), "%s", nom.c_str());
     }
 
-    trace("vue %s, %u relevés en attente", vue.nom, (unsigned)attente);
+    /*  La puissance du signal, parce qu'entendre n'est pas pouvoir parler.
+     *  Une annonce est courte et répétée : elle passe encore à −95 dBm.
+     *  Une connexion demande un échange dans les deux sens, et au-delà de
+     *  −85 dBm elle échoue sans rien dire d'autre que « refusée ». */
+    trace("vue %s, %u relevés en attente, %d dBm",
+          vue.nom, (unsigned)attente, device.getRSSI());
   }
 
   /*  Rien du tout : on montre ce que la radio a entendu. Un appareil qui
