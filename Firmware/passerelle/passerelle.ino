@@ -531,8 +531,28 @@ static void diagnosticWifi() {
 
 static uint8_t echecsWifi = 0;
 
+static void annoncerWifi() {
+  echecsWifi = 0;
+  trace("Wi-Fi : %s  (canal %d, %d dBm)",
+        WiFi.localIP().toString().c_str(), WiFi.channel(), (int)WiFi.RSSI());
+}
+
 static void assurerWifi() {
   if (WiFi.status() == WL_CONNECTED) return;
+
+  /*  Statut 0 : une association est DÉJÀ en cours.
+   *
+   *  C'est le piège. La couper pour en relancer une autre, c'est
+   *  précisément ce qui produit « sta is connecting, cannot set config »,
+   *  et la nouvelle tentative n'a jamais lieu. Sur une borne lente, ou
+   *  quand le BLE occupe l'antenne, une association met plus que nos
+   *  vingt secondes : il faut la laisser aboutir, pas la relancer.
+   */
+  if (WiFi.status() == WL_IDLE_STATUS) {
+    uint32_t fin = millis() + 12000;
+    while (WiFi.status() == WL_IDLE_STATUS && millis() < fin) delay(250);
+    if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
+  }
 
   /*  Repartir d'un état propre, et c'est le cœur du problème.
    *
@@ -559,12 +579,7 @@ static void assurerWifi() {
   uint32_t limite = millis() + 20000;
   while (WiFi.status() != WL_CONNECTED && millis() < limite) delay(250);
 
-  if (WiFi.status() == WL_CONNECTED) {
-    echecsWifi = 0;
-    trace("Wi-Fi : %s  (canal %d, %d dBm)",
-          WiFi.localIP().toString().c_str(), WiFi.channel(), (int)WiFi.RSSI());
-    return;
-  }
+  if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
 
   /* 1 = réseau introuvable, 4 = refus d'association (souvent le mot de
      passe), 5 = lien perdu, 6 = déconnecté. */
@@ -702,7 +717,8 @@ static void assurerHeure() {
     return;
   }
 
-  trace("heure introuvable, les relevés restent dans la sonde");
+  trace("heure introuvable : le serveur %s répond-il ?", SERVEUR_URL);
+  trace("  (récepteur lancé ? adresse du Mac toujours la bonne ?)");
 }
 
 /* ============ Programme ============ */
