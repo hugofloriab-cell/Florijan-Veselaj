@@ -327,7 +327,7 @@ static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
    Zéro n'est pas un échec du serveur : c'est un échec du réseau, et dans
    les deux cas on n'acquitte pas. */
 static int pousser(const char* nomSonde, uint32_t ticsCourants,
-                   uint32_t reference, uint16_t combien, time_t maintenant) {
+                   uint16_t combien, time_t maintenant) {
   String corps;
   corps.reserve(128 + combien * 110);
   corps  = "{\"passerelle\":\"" NOM_PASSERELLE "\",\"sondes\":[{\"sonde\":\"";
@@ -337,27 +337,31 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   for (uint16_t i = 0; i < combien; i++) {
     const Releve& r = tampon[i];
 
-    /*  La date du relevé, et il y a deux façons de l'obtenir.
+    /*  La date du relevé, par soustraction — et il faut dire pourquoi.
      *
-     *  La bonne : la sonde connaît l'heure, elle a donc une référence
-     *  absolue, et chaque relevé vaut `référence + ses tics`. Cette date
-     *  est décidée à la mesure. Elle ne bouge plus jamais, qu'on déverse
-     *  le relevé maintenant ou dans trois jours. C'est la seule qui
-     *  convienne à un registre.
+     *  La sonde ne date pas ses mesures. Son tampon ne contient que des
+     *  secondes cumulées depuis son premier démarrage. La seule façon
+     *  d'en tirer une date est de mesurer l'âge du relevé — l'écart entre
+     *  son compteur et le compteur courant — et de le retrancher à
+     *  l'heure connue de la passerelle.
      *
-     *  L'autre, par soustraction depuis l'heure de la passerelle : c'est
-     *  un pis-aller tant que l'horloge de la sonde n'est pas réglée. Le
-     *  même relevé déversé deux fois y gagne deux dates légèrement
-     *  différentes, donc deux lignes au registre là où il n'y a qu'une
-     *  mesure. On règle l'horloge pour ne plus en dépendre.
+     *  Ce qui compte alors, c'est que `ticsCourants` et `maintenant`
+     *  soient relevés au MÊME instant : tout délai entre les deux se
+     *  reporte identiquement sur chaque date, et le même relevé déversé
+     *  deux fois en ressort avec deux dates différentes — donc deux
+     *  lignes au registre pour une seule mesure.
+     *
+     *  La « référence » que porte l'état ne sert pas ici : elle dit quelle
+     *  heure il était quand on l'a réglée, pas à quelle heure le compteur
+     *  valait zéro. L'ajouter aux tics revenait à compter deux fois le
+     *  temps de fonctionnement.
+     *
+     *  Borné à zéro : les tics d'un relevé peuvent dépasser le compteur
+     *  courant après un redémarrage de la sonde. Mieux vaut une date au
+     *  présent qu'un relevé daté dans le futur.
      */
-    time_t quand;
-    if (reference != 0) {
-      quand = (time_t)reference + (time_t)r.tics;
-    } else {
-      uint32_t age = (ticsCourants > r.tics) ? (ticsCourants - r.tics) : 0;
-      quand = maintenant - (time_t)age;
-    }
+    uint32_t age = (ticsCourants > r.tics) ? (ticsCourants - r.tics) : 0;
+    time_t quand = maintenant - (time_t)age;
 
     char iso[25];
     struct tm utc;
@@ -465,7 +469,6 @@ static void traiter(const SondeVue& vue) {
   uint8_t  drapeaux     = e[1];
   uint16_t attente      = lireU16(e + 8);
   uint32_t ticsCourants = lireU32(e + 10);
-  uint32_t reference    = lireU32(e + 14);
 
   /*  L'heure, prise ici et pas après le déversement.
    *
@@ -490,14 +493,6 @@ static void traiter(const SondeVue& vue) {
     cCommande->writeValue(regler, sizeof(regler), true);
     trace("  horloge réglée sur la sonde");
     delay(150);
-
-    /* Relire l'état : la sonde a maintenant une référence absolue, et on
-       veut l'utiliser dès ce déversement-ci. */
-    etat = cEtat->readValue();
-    if (etat.length() >= 20) {
-      e         = (const uint8_t*)etat.c_str();
-      reference = lireU32(e + 14);
-    }
   }
 
   if (attente == 0) {
@@ -518,13 +513,13 @@ static void traiter(const SondeVue& vue) {
     clientBLE->disconnect(); return;
   }
 
-  if (maintenant < 1700000000 && reference == 0) {
+  if (maintenant < 1700000000) {
     trace("  heure inconnue, on garde tout pour le tour suivant");
     clientBLE->disconnect(); return;
   }
 
   uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
-  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant);
+  int code = pousser(vue.nom, ticsCourants, aEnvoyer, maintenant);
   trace("  %u relevés envoyés, code %d", (unsigned)aEnvoyer, code);
 
   /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
