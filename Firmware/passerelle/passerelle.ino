@@ -563,32 +563,6 @@ static void assurerWifi() {
     echecsWifi = 0;
     trace("Wi-Fi : %s  (canal %d, %d dBm)",
           WiFi.localIP().toString().c_str(), WiFi.channel(), (int)WiFi.RSSI());
-    /* Heure d'été comprise : la règle européenne, pas un décalage figé.
-       On stocke en UTC de toute façon, mais une trace lisible aide. */
-    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3",
-                 "fr.pool.ntp.org", "pool.ntp.org", "time.google.com");
-
-    /*  Et on l'attend.
-     *
-     *  Sans heure, la passerelle refuse de dater les relevés — à raison :
-     *  un registre sanitaire avec de fausses dates ne vaut rien, et mieux
-     *  vaut garder les relevés dans la sonde que les horodater au hasard.
-     *  Mais demander l'heure sans jamais l'attendre, c'est se condamner à
-     *  ce refus indéfiniment. Dix secondes suffisent largement.
-     */
-    uint32_t finNtp = millis() + 10000;
-    while (time(nullptr) < 1700000000 && millis() < finNtp) delay(250);
-
-    time_t t = time(nullptr);
-    if (t < 1700000000) {
-      trace("NTP : pas de réponse, on réessaiera (les relevés attendent)");
-    } else {
-      struct tm local;
-      localtime_r(&t, &local);
-      char quand[32];
-      strftime(quand, sizeof(quand), "%d/%m/%Y %H:%M:%S", &local);
-      trace("heure : %s", quand);
-    }
     return;
   }
 
@@ -598,6 +572,137 @@ static void assurerWifi() {
         (int)WiFi.status());
 
   if (++echecsWifi == 3) diagnosticWifi();
+}
+
+/* ============ L'heure ============ */
+
+/*  Pourquoi tout ce travail pour une date.
+ *
+ *  La passerelle refuse de dater un relevé sans heure sûre, et c'est la
+ *  seule attitude tenable : un registre sanitaire avec des dates inventées
+ *  ne vaut rien devant un contrôle, et les relevés ne sont pas perdus —
+ *  la sonde les garde tant que personne ne les acquitte.
+ *
+ *  Reste à obtenir l'heure. NTP d'abord, c'est fait pour. Mais une box
+ *  peut filtrer le port 123, un réseau d'entreprise encore plus souvent.
+ *  Alors on se rabat sur l'en-tête `Date` que porte toute réponse HTTP :
+ *  la source devient le serveur qui enregistre le registre, ce qui est
+ *  plus cohérent, pas moins.
+ */
+
+static bool heureConnue() { return time(nullptr) >= 1700000000; }
+
+static void poserHeure(time_t t) {
+  struct timeval tv;
+  tv.tv_sec  = t;
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+}
+
+static void tracerHeure(const char* source) {
+  time_t t = time(nullptr);
+  struct tm local;
+  localtime_r(&t, &local);
+  char quand[32];
+  strftime(quand, sizeof(quand), "%d/%m/%Y %H:%M:%S", &local);
+  trace("heure (%s) : %s", source, quand);
+}
+
+/*  « Wed, 09 Dec 2026 18:12:33 GMT » → secondes depuis 1970.
+ *
+ *  Conversion faite à la main plutôt qu'avec timegm() : cette fonction
+ *  n'existe pas partout, et un décalage d'une heure sur un registre
+ *  réglementaire n'est pas une broutille.
+ */
+static time_t depuisDateHttp(const String& brut) {
+  if (brut.length() < 25) return 0;
+
+  char mois[4] = {0};
+  int jour = 0, annee = 0, h = 0, mn = 0, sec = 0;
+
+  /* On saute le nom du jour, qui ne nous apprend rien. */
+  const char* p = strchr(brut.c_str(), ' ');
+  if (!p) return 0;
+  if (sscanf(p + 1, "%d %3s %d %d:%d:%d", &jour, mois, &annee, &h, &mn, &sec) != 6)
+    return 0;
+
+  static const char* noms = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  const char* trouve = strstr(noms, mois);
+  if (!trouve) return 0;
+  int m = (trouve - noms) / 3 + 1;
+
+  if (annee < 2024 || annee > 2100) return 0;
+
+  /* Jours écoulés depuis le 1er janvier 1970 (algorithme des jours civils). */
+  int a = annee - (m <= 2 ? 1 : 0);
+  int ere = (a >= 0 ? a : a - 399) / 400;
+  unsigned aDansEre = (unsigned)(a - ere * 400);
+  unsigned jDansAnnee = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + jour - 1;
+  unsigned jDansEre = aDansEre * 365 + aDansEre / 4 - aDansEre / 100 + jDansAnnee;
+  long jours = (long)ere * 146097 + (long)jDansEre - 719468;
+
+  return (time_t)jours * 86400 + h * 3600 + mn * 60 + sec;
+}
+
+static time_t heureDuServeur() {
+  HTTPClient http;
+  bool ouvert;
+
+#if VERIFIER_CERTIFICAT
+  WiFiClientSecure clientTls;
+  clientTls.setCACert(CERTIFICAT_RACINE);
+  ouvert = http.begin(clientTls, SERVEUR_URL);
+#else
+  static WiFiClientSecure clientLache;
+  clientLache.setInsecure();
+  ouvert = (String(SERVEUR_URL).startsWith("https"))
+         ? http.begin(clientLache, SERVEUR_URL)
+         : http.begin(SERVEUR_URL);
+#endif
+  if (!ouvert) return 0;
+
+  const char* entetes[] = { "Date" };
+  http.collectHeaders(entetes, 1);
+  http.setConnectTimeout(6000);
+  http.setTimeout(8000);
+  http.addHeader("Authorization", "Bearer " SERVEUR_JETON);
+
+  /*  Le code de retour nous est égal : même un refus porte sa date.
+   *  C'est l'en-tête qu'on vient chercher, pas le contenu. */
+  int code = http.sendRequest("HEAD");
+  if (code <= 0) code = http.GET();
+
+  String date = http.header("Date");
+  http.end();
+
+  if (date.length() == 0) return 0;
+  return depuisDateHttp(date);
+}
+
+static void assurerHeure() {
+  if (heureConnue() || WiFi.status() != WL_CONNECTED) return;
+
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+  tzset();
+
+  /* 1. NTP, avec un serveur français en tête. */
+  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3",
+               "fr.pool.ntp.org", "pool.ntp.org", "time.google.com");
+
+  uint32_t fin = millis() + 8000;
+  while (!heureConnue() && millis() < fin) delay(250);
+  if (heureConnue()) { tracerHeure("NTP"); return; }
+
+  /* 2. L'en-tête Date du serveur. */
+  trace("NTP muet, on demande l'heure au serveur");
+  time_t t = heureDuServeur();
+  if (t >= 1700000000) {
+    poserHeure(t);
+    tracerHeure("serveur");
+    return;
+  }
+
+  trace("heure introuvable, les relevés restent dans la sonde");
 }
 
 /* ============ Programme ============ */
@@ -621,6 +726,7 @@ void setup() {
 
 void loop() {
   assurerWifi();
+  assurerHeure();
 
   BLEScan* scan = BLEDevice::getScan();
   /* Balayage ACTIF, et c'est indispensable : les données constructeur
