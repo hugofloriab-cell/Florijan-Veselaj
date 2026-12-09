@@ -251,7 +251,10 @@ static void retenirSondes(BLEScan* scan) {
 
     SondeVue& vue = trouvees[nbTrouvees++];
     vue.adresse = new BLEAddress(device.getAddress());
-    vue.typeAdresse = device.getAddressType();
+    /*  Conversion explicite : selon la version du cœur, getAddressType()
+     *  rend soit l'énumération, soit l'octet brut. La conversion vaut
+     *  dans les deux sens, la valeur est la même. */
+    vue.typeAdresse = (esp_ble_addr_type_t)device.getAddressType();
     vue.attente = attente;
 
     auto nom = device.getName();
