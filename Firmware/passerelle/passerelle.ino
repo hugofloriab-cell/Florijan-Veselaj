@@ -327,7 +327,7 @@ static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
    Zéro n'est pas un échec du serveur : c'est un échec du réseau, et dans
    les deux cas on n'acquitte pas. */
 static int pousser(const char* nomSonde, uint32_t ticsCourants,
-                   uint16_t combien, time_t maintenant) {
+                   uint32_t reference, uint16_t combien, time_t maintenant) {
   String corps;
   corps.reserve(128 + combien * 110);
   corps  = "{\"passerelle\":\"" NOM_PASSERELLE "\",\"sondes\":[{\"sonde\":\"";
@@ -360,8 +360,22 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
      *  courant après un redémarrage de la sonde. Mieux vaut une date au
      *  présent qu'un relevé daté dans le futur.
      */
-    uint32_t age = (ticsCourants > r.tics) ? (ticsCourants - r.tics) : 0;
-    time_t quand = maintenant - (time_t)age;
+    time_t quand;
+    if (reference != 0) {
+      /*  La bonne méthode : la sonde connaît l'heure de son tic zéro,
+       *  donc chaque relevé vaut `référence + ses tics`. Cette date est
+       *  décidée à la mesure et ne bouge plus jamais — y compris pour un
+       *  relevé déversé trois jours plus tard, après une panne réseau. */
+      quand = (time_t)reference + (time_t)r.tics;
+    } else {
+      /*  Le pis-aller, tant que l'horloge n'est pas réglée : l'âge du
+       *  relevé retranché à l'heure de la passerelle. Borné à zéro, car
+       *  les tics peuvent dépasser le compteur courant après un
+       *  redémarrage de la sonde — mieux vaut dater au présent que dans
+       *  le futur. */
+      uint32_t age = (ticsCourants > r.tics) ? (ticsCourants - r.tics) : 0;
+      quand = maintenant - (time_t)age;
+    }
 
     char iso[25];
     struct tm utc;
@@ -469,6 +483,7 @@ static void traiter(const SondeVue& vue) {
   uint8_t  drapeaux     = e[1];
   uint16_t attente      = lireU16(e + 8);
   uint32_t ticsCourants = lireU32(e + 10);
+  uint32_t reference    = lireU32(e + 14);   /* heure du tic zéro, 0 si inconnue */
 
   /*  L'heure, prise ici et pas après le déversement.
    *
@@ -485,14 +500,26 @@ static void traiter(const SondeVue& vue) {
    *  une coupure réseau de trois jours. C'est ce qui sépare un registre
    *  d'un graphique. */
   if (!(drapeaux & DRAPEAU_HORLOGE_OK) && maintenant >= 1700000000) {
+    /*  Et c'est bien « l'heure moins les tics » qu'il faut envoyer.
+     *
+     *  La sonde range cette valeur telle quelle et la republie comme
+     *  « référence unix ». Elle ne garde aucune trace du tic auquel elle
+     *  correspondait. Le champ n'a donc qu'un sens possible : l'heure
+     *  qu'il était quand le compteur valait zéro. Lui donner l'heure
+     *  courante revient à décaler tous les relevés du temps de
+     *  fonctionnement de la sonde — quarante minutes, un jour, selon
+     *  depuis quand elle tourne.
+     */
+    uint32_t origine = (uint32_t)maintenant - ticsCourants;
     uint8_t regler[5] = { 0x01,
-                          (uint8_t)( maintenant        & 0xFF),
-                          (uint8_t)((maintenant >>  8) & 0xFF),
-                          (uint8_t)((maintenant >> 16) & 0xFF),
-                          (uint8_t)((maintenant >> 24) & 0xFF) };
+                          (uint8_t)( origine        & 0xFF),
+                          (uint8_t)((origine >>  8) & 0xFF),
+                          (uint8_t)((origine >> 16) & 0xFF),
+                          (uint8_t)((origine >> 24) & 0xFF) };
     cCommande->writeValue(regler, sizeof(regler), true);
     trace("  horloge réglée sur la sonde");
     delay(150);
+    reference = origine;
   }
 
   if (attente == 0) {
@@ -513,13 +540,13 @@ static void traiter(const SondeVue& vue) {
     clientBLE->disconnect(); return;
   }
 
-  if (maintenant < 1700000000) {
+  if (maintenant < 1700000000 && reference == 0) {
     trace("  heure inconnue, on garde tout pour le tour suivant");
     clientBLE->disconnect(); return;
   }
 
   uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
-  int code = pousser(vue.nom, ticsCourants, aEnvoyer, maintenant);
+  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant);
   trace("  %u relevés envoyés, code %d", (unsigned)aEnvoyer, code);
 
   /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du

@@ -1,63 +1,21 @@
-/*
- *  sonde-haccp.ino — Sonde de température HACCP sur ESP32 + DS18B20
- *  ─────────────────────────────────────────────────────────────────────────
+/* sonde-haccp — enregistreur de température autonome pour la check-list
+ * petit déjeuner de l'Hôtel Ibis Sisteron.
  *
- *  LA SONDE EST AUTONOME, LE TÉLÉPHONE N'EST QU'UN RAMASSEUR
+ * Carte    : ESP32-C3 (XIAO, SuperMini) ou ESP32 classique (DevKit, WROOM-32)
+ *            Le brochage et le réveil s'adaptent à la puce — voir config.h.
+ * Capteur  : DS18B20 étanche déporté
+ * Radio    : BLE — la tablette vient chercher l'historique
+ * Piles    : 3 × AA lithium, plus d'un an d'autonomie
  *
- *  Une chambre froide est le pire endroit du monde pour un signal radio :
- *  parois métalliques, porte fermée, sous-sol. Une sonde qui ne sait
- *  enregistrer que lorsqu'un téléphone l'écoute produit un registre troué,
- *  et un registre troué ne vaut rien lors d'un contrôle.
+ * Le protocole est décrit dans ../../PROTOCOLE-BLE.md. Toute modification du
+ * format des trames doit être reportée dans la fiche (section « Sondes »).
  *
- *  Donc : la sonde mesure et garde 24 h d'historique dans sa mémoire RTC,
- *  quoi qu'il arrive. Elle diffuse en BLE à chaque réveil — gratuit, trois
- *  secondes. Et elle ne monte en Wi-Fi qu'une fois par heure, parce qu'une
- *  connexion Wi-Fi coûte dix fois une diffusion BLE en énergie.
- *
- *  ─────────────────────────────────────────────────────────────────────────
- *  AUCUN HORODATAGE N'EST ÉCRIT ICI
- *
- *  L'oscillateur RTC interne de l'ESP32 dérive de plusieurs pour cent : au
- *  bout d'une semaine de sommeil, une heure « sonde » ne vaut plus une heure.
- *  Chaque enregistrement porte donc son ÂGE en secondes, et c'est le
- *  téléphone qui calcule la date absolue au moment où il le reçoit. La
- *  dérive disparaît, et il n'y a rien à resynchroniser.
- *
- *  ─────────────────────────────────────────────────────────────────────────
- *  BUDGET ÉNERGIE (18650 de 3000 mAh)
- *
- *      mesure 11 bits × 3        1,1 s
- *      diffusion BLE             3,0 s
- *      ----------------------------------
- *      éveil par cycle           4,1 s sur 300  →  1,4 %
- *      consommation moyenne      ≈ 1,1 mA       →  ≈ 110 jours
- *
- *  Le Wi-Fi horaire retire une quinzaine de jours. Mesurer toutes les
- *  minutes au lieu de cinq les diviserait par cinq : la période est le seul
- *  réglage qui compte vraiment pour l'autonomie.
- *
- *  ─────────────────────────────────────────────────────────────────────────
- *  LIMITE CONNUE DU DS18B20, À LIRE AVANT DE L'INSTALLER DANS UN CONGÉLATEUR
- *
- *  Le DS18B20 est donné à ±0,5 °C entre −10 et +85 °C seulement. En dessous,
- *  la tolérance monte jusqu'à ±2 °C — insuffisant pour justifier un −18 °C
- *  devant un inspecteur. Deux parades, cumulables :
- *
- *    · le décalage de correction (DECALAGE, réglable depuis l'app), relevé
- *      une fois contre un thermomètre étalonné. C'est aussi la vérification
- *      périodique qu'exige la réglementation ;
- *    · pour du négatif, prévoir à terme une Pt1000, qui tient ±0,3 °C
- *      jusqu'à −50 °C.
- *
- *  Et dans tous les cas : la sonde se place dans un flacon de glycol, jamais
- *  à l'air libre. À l'air libre, chaque ouverture de porte déclenche une
- *  fausse alerte ; dans le glycol, on mesure la température du produit,
- *  qui est la seule qui intéresse la réglementation.
- *
- *  ─────────────────────────────────────────────────────────────────────────
- *  BIBLIOTHÈQUES :  OneWire · DallasTemperature  (gestionnaire Arduino)
- *  CARTE         :  ESP32 Dev Module
+ * Principe : le programme ne tourne pas en boucle. Chaque réveil exécute
+ * setup() du début à la fin puis repart en veille profonde ; loop() n'est
+ * jamais atteint. Tout ce qui doit survivre est en RTC_DATA_ATTR.
  */
+
+#include "config.h"
 
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -65,623 +23,1274 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <Preferences.h>
 #include <esp_sleep.h>
+#include <driver/gpio.h>
+#include <Preferences.h>
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  #include <driver/rtc_io.h>
+#endif
 
-// ═════════════════════════════════════════════════════════════════════════
-//  RÉGLAGES
-// ═════════════════════════════════════════════════════════════════════════
+/* esp_read_mac() et ESP_MAC_BT ont déménagé : esp_mac.h depuis ESP-IDF 5
+   (cœur Arduino 3.x), esp_system.h avant. On laisse le préprocesseur trancher
+   plutôt que de parier sur une version. */
+#if __has_include(<esp_mac.h>)
+  #include <esp_mac.h>
+#else
+  #include <esp_system.h>
+#endif
 
-static const uint8_t  BROCHE_SONDE      = 4;        // DS18B20 sur GPIO 4
-static const uint8_t  BROCHE_BOUTON     = 0;        // BOOT : passe en appairage
-static const uint8_t  BROCHE_BATTERIE   = 35;       // pont diviseur, 255 si absent
+#if ALERTE_WIFI || PORTAIL_WIFI
+  #include <WiFi.h>
+#endif
 
-static const char*    NOM_SONDE         = "HACCP-C456";
+#if ALERTE_WIFI
+  #include <WiFiClientSecure.h>
+  #include <HTTPClient.h>
+#endif
 
-// Le numéro de série distingue deux sondes du même modèle. À changer pour
-// chaque exemplaire fabriqué — c'est lui que l'app retient à l'appairage.
-static const uint32_t NUMERO_SERIE      = 0xC456;
+#if PORTAIL_WIFI
+  #include <WebServer.h>
+  #if PORTAIL_MODE == PORTAIL_STATION
+    #include <ESPmDNS.h>
+  #endif
+#endif
 
-static const uint16_t PERIODE_DEFAUT_MIN = 5;       // entre deux mesures
-static const uint16_t PERIODE_WIFI_MIN   = 60;      // entre deux envois Wi-Fi
-static const uint16_t FENETRE_BLE_MS     = 3000;    // diffusion par réveil
-static const uint16_t FENETRE_ALERTE_MS  = 10000;   // diffusion quand ça va mal
-static const uint16_t PERIODE_ALERTE_MIN = 1;       // mesure quand ça va mal
-static const uint16_t FENETRE_APPAIRAGE_S = 120;    // après appui sur le bouton
+/* ============ Protocole ============ */
 
-static const uint16_t CAPACITE_TAMPON    = 288;     // 24 h à 5 min
+#define UUID_SERVICE    "e9ea0001-6d2c-4f8b-9a35-0b7c1d4e5f60"
+#define UUID_ETAT       "e9ea0002-6d2c-4f8b-9a35-0b7c1d4e5f60"
+#define UUID_HISTORIQUE "e9ea0003-6d2c-4f8b-9a35-0b7c1d4e5f60"
+#define UUID_COMMANDE   "e9ea0004-6d2c-4f8b-9a35-0b7c1d4e5f60"
 
-// Diffusion : UUID 16 bits de service.
-//
-// iOS n'autorise le scan en arrière-plan QUE filtré sur un UUID de service.
-// Sans cet UUID dans la trame d'annonce, l'app ne collecterait rien dès
-// qu'elle n'est pas au premier plan — c'est-à-dire presque toujours.
-//
-// 0xFFE0 est un UUID de convenance. Avant commercialisation, il faut un
-// identifiant attribué par le Bluetooth SIG.
-static const uint16_t UUID_SERVICE_DIFFUSION = 0xFFE0;
+#define VERSION_PROTOCOLE 1
 
-// Configuration : service GATT 128 bits, joignable seulement en appairage.
-#define UUID_SERVICE_CONFIG   "7f2c1a00-9b3e-4d51-8a16-0c5f7e2b4d90"
-#define UUID_CARAC_REGLAGES   "7f2c1a01-9b3e-4d51-8a16-0c5f7e2b4d90"
-#define UUID_CARAC_HISTORIQUE "7f2c1a02-9b3e-4d51-8a16-0c5f7e2b4d90"
-#define UUID_CARAC_ETAT       "7f2c1a03-9b3e-4d51-8a16-0c5f7e2b4d90"
+#define DRAPEAU_HORLOGE_OK    0x01
+#define DRAPEAU_ALERTE_T      0x02
+#define DRAPEAU_PILE_FAIBLE   0x04
+#define DRAPEAU_TAMPON_PLEIN  0x08
+#define DRAPEAU_CAPTEUR_HS    0x10
+#define DRAPEAU_REVEIL_MANUEL 0x20
 
-// ═════════════════════════════════════════════════════════════════════════
-//  ÉTAT D'UNE MESURE
-// ═════════════════════════════════════════════════════════════════════════
+#define TEMPERATURE_INVALIDE ((int16_t)0x8000)
 
-enum EtatMesure : uint8_t {
-    MESURE_OK       = 0,   // valeur exploitable
-    MESURE_SUSPECTE = 1,   // valeur gardée, mais variation anormale
-    MESURE_PANNE    = 2    // capteur muet ou incohérent : pas de valeur
+/* Marqueur écrit en mémoire RTC. S'il est absent au démarrage, c'est que
+   l'alimentation a été coupée : on repart d'un tampon vide. */
+#define MAGIE 0x48414331UL  /* "HAC1" */
+
+/* ============ Persistance en mémoire RTC ============ */
+
+/* Conservée pendant la veille profonde, perdue si les piles sont retirées.
+   D'où la consigne : synchroniser avant de changer les piles. */
+typedef struct {
+  uint32_t tics;   /* horloge propre de la sonde, en secondes */
+  int16_t  centi;  /* température × 100 */
+  uint8_t  pile;   /* pourcentage */
+  uint8_t  drapeaux;
+} Releve;
+
+RTC_DATA_ATTR static uint32_t rtcMagie      = 0;
+RTC_DATA_ATTR static Releve   rtcTampon[CAPACITE_TAMPON];
+RTC_DATA_ATTR static uint16_t rtcTete       = 0;  /* prochaine case à écrire   */
+RTC_DATA_ATTR static uint16_t rtcAttente    = 0;  /* relevés non acquittés     */
+RTC_DATA_ATTR static uint32_t rtcTics       = 0;  /* secondes depuis la mise sous tension */
+RTC_DATA_ATTR static uint32_t rtcProchain   = 0;  /* tics de la prochaine mesure */
+RTC_DATA_ATTR static uint32_t rtcUnixRef    = 0;  /* heure réglée par la tablette */
+RTC_DATA_ATTR static uint8_t  rtcIntervalle = INTERVALLE_MINUTES;
+RTC_DATA_ATTR static int16_t  rtcOffset     = OFFSET_ETALONNAGE_CENTI;
+RTC_DATA_ATTR static int16_t  rtcSeuilMin   = SEUIL_MIN_CENTI;
+RTC_DATA_ATTR static int16_t  rtcSeuilMax   = SEUIL_MAX_CENTI;
+RTC_DATA_ATTR static uint8_t  rtcDrapeaux   = 0;
+RTC_DATA_ATTR static uint16_t rtcTension    = 0;
+RTC_DATA_ATTR static int16_t  rtcDerniere   = TEMPERATURE_INVALIDE;
+RTC_DATA_ATTR static uint8_t  rtcPile       = 100;
+RTC_DATA_ATTR static char     rtcNom[17]    = EMPLACEMENT;
+RTC_DATA_ATTR static uint8_t  rtcHorsSeuil  = 0;  /* mesures consécutives hors seuils */
+RTC_DATA_ATTR static uint8_t  rtcCyclesMuets = 0; /* réveils sans fenêtre radio */
+RTC_DATA_ATTR static uint32_t rtcDerniereAlerte = 0;
+RTC_DATA_ATTR static uint8_t  rtcEchecsAlerte   = 0;  /* envois ratés d'affilée */
+
+/* ============ État de la session en cours ============ */
+
+static OneWire           unFil(BROCHE_1WIRE);
+static DallasTemperature capteur(&unFil);
+
+static BLEServer         *serveur     = nullptr;
+static BLECharacteristic *carEtat     = nullptr;
+static BLECharacteristic *carHisto    = nullptr;
+static BLECharacteristic *carCommande = nullptr;
+
+static volatile bool     connecte      = false;
+static volatile bool     deversementDemande = false;
+static volatile uint16_t deversementDepuis  = 0xFFFF;
+static volatile uint32_t finFenetreMs  = 0;
+static uint16_t          mtu           = 23;
+
+#if TRACE
+  #define trace(...) do { Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
+#else
+  #define trace(...) do {} while (0)
+#endif
+
+/* ============ Réglages qui survivent aux piles ============ */
+
+/* La mémoire RTC survit à la veille profonde, pas au retrait des piles. Or
+   l'étalonnage doit survivre à un changement de piles : une sonde qui perd
+   silencieusement sa correction continue d'enregistrer, mais faux, et personne
+   ne s'en aperçoit. Sur un registre sanitaire, c'est la pire des pannes.
+
+   Ces cinq réglages — ceux qu'une tablette peut modifier à distance — vont donc
+   aussi en mémoire flash, qui ne dépend d'aucune alimentation. On n'y écrit que
+   lorsqu'ils changent, c'est-à-dire quelques fois dans la vie de la sonde :
+   aucune usure à craindre. */
+
+static void reglagesCharger() {
+  Preferences p;
+  if (!p.begin("sonde", true)) return;          /* lecture seule */
+  rtcOffset     = p.getShort("offset",     OFFSET_ETALONNAGE_CENTI);
+  rtcSeuilMin   = p.getShort("seuilmin",   SEUIL_MIN_CENTI);
+  rtcSeuilMax   = p.getShort("seuilmax",   SEUIL_MAX_CENTI);
+  rtcIntervalle = p.getUChar("intervalle", INTERVALLE_MINUTES);
+  char nom[sizeof(rtcNom)] = { 0 };
+  if (p.getString("nom", nom, sizeof(nom)) > 0 && nom[0]) {
+    strncpy(rtcNom, nom, sizeof(rtcNom) - 1);
+    rtcNom[sizeof(rtcNom) - 1] = '\0';
+  }
+  p.end();
+  trace("reglages relus de la flash : offset %d, seuils %d/%d, %u min, \"%s\"",
+        (int)rtcOffset, (int)rtcSeuilMin, (int)rtcSeuilMax,
+        (unsigned)rtcIntervalle, rtcNom);
+}
+
+static void reglagesEnregistrer() {
+  Preferences p;
+  if (!p.begin("sonde", false)) { trace("flash indisponible"); return; }
+  p.putShort("offset",     rtcOffset);
+  p.putShort("seuilmin",   rtcSeuilMin);
+  p.putShort("seuilmax",   rtcSeuilMax);
+  p.putUChar("intervalle", rtcIntervalle);
+  p.putString("nom",       rtcNom);
+  p.end();
+  trace("reglages ecrits en flash");
+}
+
+/* ============ Mesures ============ */
+
+/* Le DS18B20 est alimenté par une broche : hors mesure il ne consomme rien,
+   pas même son microampère de veille. */
+static int16_t lireTemperature() {
+#if BROCHE_CAPTEUR_VCC >= 0
+  pinMode(BROCHE_CAPTEUR_VCC, OUTPUT);
+  digitalWrite(BROCHE_CAPTEUR_VCC, HIGH);
+  delay(12);                       /* le capteur a besoin de se stabiliser */
+#endif
+
+  capteur.begin();
+  capteur.setResolution(12);       /* 0,0625 °C, conversion 750 ms */
+  capteur.requestTemperatures();
+  float c = capteur.getTempCByIndex(0);
+
+#if BROCHE_CAPTEUR_VCC >= 0
+  digitalWrite(BROCHE_CAPTEUR_VCC, LOW);
+  pinMode(BROCHE_CAPTEUR_VCC, INPUT);
+#endif
+
+  if (c == DEVICE_DISCONNECTED_C || c < -60.0f || c > 125.0f) {
+    rtcDrapeaux |= DRAPEAU_CAPTEUR_HS;
+    return TEMPERATURE_INVALIDE;
+  }
+  rtcDrapeaux &= ~DRAPEAU_CAPTEUR_HS;
+  return (int16_t)lroundf(c * 100.0f) + rtcOffset;
+}
+
+/* Le pont diviseur n'est fermé que le temps de la mesure : en permanence, ses
+   2 MΩ consommeraient plus que l'ESP32 endormi. */
+static uint16_t lireTensionPile() {
+#if PILE_SIMULEE
+  /* Banc d'essai : le pont diviseur n'est pas câblé et la broche flotte.
+     Mieux vaut annoncer une batterie pleine qu'une valeur fantaisiste. */
+  return PILE_PLEINE_MV;
+#else
+  pinMode(BROCHE_PONT, OUTPUT);
+  digitalWrite(BROCHE_PONT, HIGH);
+  /* Pas de réglage d'atténuation : le cœur Arduino ESP32 est déjà sur la plus
+     large (11 dB), et le nom de cette valeur a changé d'une version à l'autre.
+     analogReadMilliVolts() applique de toute façon l'étalonnage d'usine. */
+  delay(3);                        /* charge du condensateur de filtrage */
+
+  uint32_t somme = 0;
+  for (int i = 0; i < 8; i++) { somme += analogReadMilliVolts(BROCHE_PILE); delay(1); }
+
+  digitalWrite(BROCHE_PONT, LOW);
+  pinMode(BROCHE_PONT, INPUT);
+
+  return (uint16_t)((somme / 8.0f) * PONT_RAPPORT);
+#endif
+}
+
+/* Conversion tension → pourcentage. La courbe d'une pile lithium AA est très
+   plate : une interpolation linéaire sur la plage utile suffit, et le suivi
+   d'autonomie de la fiche travaille de toute façon sur la pente mesurée. */
+static uint8_t pourcentagePile(uint16_t mv) {
+  if (mv >= PILE_PLEINE_MV) return 100;
+  if (mv <= PILE_VIDE_MV)   return 0;
+  return (uint8_t)(100UL * (mv - PILE_VIDE_MV) / (PILE_PLEINE_MV - PILE_VIDE_MV));
+}
+
+/* ============ Tampon circulaire ============ */
+
+static void rangerReleve(int16_t centi, uint8_t pile, uint8_t drapeaux) {
+  rtcTampon[rtcTete].tics     = rtcTics;
+  rtcTampon[rtcTete].centi    = centi;
+  rtcTampon[rtcTete].pile     = pile;
+  rtcTampon[rtcTete].drapeaux = drapeaux;
+  rtcTete = (rtcTete + 1) % CAPACITE_TAMPON;
+
+  if (rtcAttente < CAPACITE_TAMPON) {
+    rtcAttente++;
+  } else {
+    /* Le tampon a fait le tour sans synchronisation : le plus ancien relevé
+       vient d'être écrasé. On le signale, la fiche affichera un trou. */
+    rtcDrapeaux |= DRAPEAU_TAMPON_PLEIN;
+  }
+}
+
+/* Les relevés en attente, du plus ancien au plus récent. */
+static const Releve *releveEnAttente(uint16_t index) {
+  uint16_t debut = (rtcTete + CAPACITE_TAMPON - rtcAttente) % CAPACITE_TAMPON;
+  return &rtcTampon[(debut + index) % CAPACITE_TAMPON];
+}
+
+static void acquitter(uint16_t jusqua) {
+  uint16_t n = jusqua + 1;
+  if (n > rtcAttente) n = rtcAttente;
+  rtcAttente -= n;
+  if (rtcAttente == 0) rtcDrapeaux &= ~DRAPEAU_TAMPON_PLEIN;
+  trace("acquitte %u, reste %u", n, rtcAttente);
+}
+
+/* ============ Trames BLE ============ */
+
+static void ecrireU16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+static void ecrireU32(uint8_t *p, uint32_t v) {
+  p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+}
+static uint16_t lireU16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t lireU32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void publierEtat(bool notifier) {
+  uint8_t t[20];
+  t[0] = VERSION_PROTOCOLE;
+  t[1] = rtcDrapeaux;
+  ecrireU16(t + 2, rtcTension);
+  t[4] = rtcPile;
+  t[5] = rtcIntervalle;
+  ecrireU16(t + 6, (uint16_t)rtcDerniere);
+  ecrireU16(t + 8, rtcAttente);
+  ecrireU32(t + 10, rtcTics);
+  ecrireU32(t + 14, rtcUnixRef);
+  ecrireU16(t + 18, (uint16_t)rtcOffset);
+
+  if (!carEtat) return;
+  carEtat->setValue(t, sizeof(t));
+  if (notifier && connecte) carEtat->notify();
+}
+
+/* Déversement de l'historique : paquets de relevés jusqu'à épuisement, puis
+   un paquet vide qui marque la fin. La tablette n'acquitte qu'après avoir
+   écrit ; en cas de coupure, rien n'est perdu. */
+static void deverserHistorique(uint16_t depuis) {
+  if (depuis == 0xFFFF) depuis = 0;
+
+  uint16_t parPaquet = (mtu > 30) ? (uint16_t)((mtu - 3 - 4) / 8) : 2;
+  if (parPaquet > 20) parPaquet = 20;
+
+  uint8_t paquet[4 + 20 * 8];
+  uint16_t i = depuis;
+
+  trace("deversement depuis %u sur %u (mtu %u, %u/paquet)", depuis, rtcAttente, mtu, parPaquet);
+
+  while (i < rtcAttente && connecte) {
+    uint16_t n = rtcAttente - i;
+    if (n > parPaquet) n = parPaquet;
+
+    ecrireU16(paquet, i);
+    ecrireU16(paquet + 2, n);
+    for (uint16_t k = 0; k < n; k++) {
+      const Releve *r = releveEnAttente(i + k);
+      uint8_t *c = paquet + 4 + k * 8;
+      ecrireU32(c, r->tics);
+      ecrireU16(c + 4, (uint16_t)r->centi);
+      c[6] = r->pile;
+      c[7] = r->drapeaux;
+    }
+    carHisto->setValue(paquet, 4 + n * 8);
+    carHisto->notify();
+    i += n;
+    delay(14);   /* laisse la pile BLE écouler sa file d'attente */
+  }
+
+  if (!connecte) return;
+  ecrireU16(paquet, i);
+  ecrireU16(paquet + 2, 0);
+  carHisto->setValue(paquet, 4);
+  carHisto->notify();
+  trace("deversement termine");
+}
+
+/* ============ Rappels BLE ============ */
+
+/* Les cœurs Arduino ESP32 ont fait varier la signature de ces rappels : selon
+   la version, la bibliothèque appelle la forme à un ou à deux arguments. On
+   déclare les deux, sans « override » — ainsi le code compile quelle que soit
+   la version, et reçoit l'appel dans tous les cas. */
+class RappelsServeur : public BLEServerCallbacks {
+  void connexion() {
+    connecte = true;
+    /* Tant qu'une tablette est là, on ne repart pas en veille. */
+    finFenetreMs = millis() + 60000UL;
+    trace("connecte");
+  }
+  void deconnexion() {
+    connecte = false;
+    /* Petite fenêtre de repêchage : une déconnexion accidentelle en pleine
+       synchronisation ne doit pas obliger à attendre 30 minutes. */
+    finFenetreMs = millis() + 20000UL;
+    BLEDevice::startAdvertising();
+    trace("deconnecte");
+  }
+ public:
+  void onConnect(BLEServer *s) { connexion(); }
+  void onConnect(BLEServer *s, esp_ble_gatts_cb_param_t *param) { connexion(); }
+  void onDisconnect(BLEServer *s) { deconnexion(); }
+  void onDisconnect(BLEServer *s, esp_ble_gatts_cb_param_t *param) { deconnexion(); }
+  void onMtuChanged(BLEServer *s, esp_ble_gatts_cb_param_t *param) {
+    mtu = param->mtu.mtu;
+    trace("mtu %u", mtu);
+  }
 };
 
-struct Enregistrement {
-    uint32_t instant;      // secondes depuis le premier démarrage
-    int16_t  centiemes;    // température ×100
-    uint8_t  etat;
-    uint8_t  reserve;
+class RappelsCommande : public BLECharacteristicCallbacks {
+ public:
+  void onWrite(BLECharacteristic *c) { traiter(c); }
+  void onWrite(BLECharacteristic *c, esp_ble_gatts_cb_param_t *param) { traiter(c); }
+
+ private:
+  void traiter(BLECharacteristic *c) {
+    uint8_t *d = c->getData();
+    size_t   n = c->getLength();
+    if (n < 1) return;
+
+    /* La fenêtre est repoussée à chaque commande : une synchronisation longue
+       ne se fait pas couper par l'expiration du minuteur. */
+    finFenetreMs = millis() + 60000UL;
+
+    switch (d[0]) {
+      case 0x01:                                   /* régler l'horloge */
+        if (n >= 5) {
+          rtcUnixRef   = lireU32(d + 1);
+          rtcDrapeaux |= DRAPEAU_HORLOGE_OK;
+          trace("horloge %lu", (unsigned long)rtcUnixRef);
+        }
+        break;
+
+      case 0x02:                                   /* déverser l'historique */
+        deversementDepuis  = (n >= 3) ? lireU16(d + 1) : 0xFFFF;
+        deversementDemande = true;
+        break;
+
+      case 0x03:                                   /* acquitter */
+        if (n >= 3) acquitter(lireU16(d + 1));
+        break;
+
+      case 0x04:                                   /* changer l'intervalle */
+        if (n >= 2 && d[1] >= 1 && d[1] <= 240) {
+          rtcIntervalle = d[1];
+          rtcProchain   = rtcTics + (uint32_t)rtcIntervalle * 60UL;
+          reglagesEnregistrer();
+        }
+        break;
+
+      case 0x05:                                   /* offset d'étalonnage */
+        if (n >= 3) {
+          rtcOffset = (int16_t)lireU16(d + 1);
+          reglagesEnregistrer();
+        }
+        break;
+
+      case 0x06:                                   /* seuils d'alerte */
+        if (n >= 5) {
+          rtcSeuilMin = (int16_t)lireU16(d + 1);
+          rtcSeuilMax = (int16_t)lireU16(d + 3);
+          reglagesEnregistrer();
+        }
+        break;
+
+      case 0x07:                                   /* rester éveillé */
+        finFenetreMs = millis() + 300000UL;
+        break;
+
+      case 0x08: {                                 /* nommer l'emplacement */
+        size_t len = n - 1;
+        if (len > 16) len = 16;
+        memcpy(rtcNom, d + 1, len);
+        rtcNom[len] = '\0';
+        reglagesEnregistrer();
+        break;
+      }
+    }
+    publierEtat(true);
+  }
 };
 
-// ═════════════════════════════════════════════════════════════════════════
-//  MÉMOIRE QUI SURVIT AU SOMMEIL PROFOND
-//
-//  Le sommeil profond est un redémarrage : seule la mémoire RTC (8 Ko)
-//  traverse. Le tampon y tient en 2,3 Ko.
-//
-//  Une coupure d'alimentation, elle, efface tout : les réglages vont donc
-//  en NVS (Preferences), qui est en flash.
-// ═════════════════════════════════════════════════════════════════════════
+/* ============ Fenêtre radio ============ */
 
-RTC_DATA_ATTR uint32_t       horloge           = 0;   // secondes cumulées
-RTC_DATA_ATTR uint32_t       sequence          = 0;   // mesures depuis la pose
-RTC_DATA_ATTR uint32_t       dernierEnvoiWifi  = 0;
-RTC_DATA_ATTR uint16_t       nbEnregistrements = 0;
-RTC_DATA_ATTR uint16_t       tete              = 0;   // prochaine écriture
-RTC_DATA_ATTR int16_t        dernierValide     = 0;
-RTC_DATA_ATTR uint16_t       cyclesHorsPlage   = 0;   // depuis le début de l'écart
-RTC_DATA_ATTR bool           aDejaMesure       = false;
-RTC_DATA_ATTR Enregistrement tampon[CAPACITE_TAMPON];
-
-// ═════════════════════════════════════════════════════════════════════════
-//  OBJETS
-// ═════════════════════════════════════════════════════════════════════════
-
-OneWire            busUnFil(BROCHE_SONDE);
-DallasTemperature  capteur(&busUnFil);
-Preferences        reglages;
-
-static uint16_t periodeMinutes = PERIODE_DEFAUT_MIN;
-static int16_t  decalage       = 0;        // correction d'étalonnage, ×100
-
-/*  Les seuils de l'enceinte, en centièmes de degré.
- *
- *  Ils sont posés par l'app à l'appairage, d'après le type d'enceinte :
- *  0 à +4 °C pour une banque réfrigérée, −24 à −18 pour un congélateur. La
- *  même sonde sert aux deux — c'est l'enceinte qui porte les limites, pas
- *  le capteur, et une sonde déplacée hérite des limites de son nouveau poste.
- *
- *  Pourquoi les mettre AUSSI dans la sonde, alors que l'app sait les juger ?
- *  Pour deux raisons que la radio impose :
- *
- *    · la sonde peut allonger sa diffusion et resserrer sa période quand ça
- *      va mal, pour que le téléphone l'entende plus tôt. Elle ne peut le
- *      décider que si elle connaît ses propres seuils ;
- *    · le drapeau « hors plage » voyage dans la trame d'annonce : l'app
- *      affiche l'alerte à la première trame reçue, sans rien calculer.
- *
- *  MAIS_SEUIL_ABSENT désactive la surveillance : une cellule de
- *  refroidissement est hors plage pendant tout son cycle, par construction.
- */
-static const int16_t SEUIL_ABSENT = 32767;
-static int16_t  seuilMin       = SEUIL_ABSENT;
-static int16_t  seuilMax       = SEUIL_ABSENT;
-
-/*  Minutes d'écart continu avant de confirmer l'alerte.
- *
- *  C'EST LE RÉGLAGE LE PLUS IMPORTANT DU FICHIER.
- *
- *  Une chambre froide sort de sa plage plusieurs fois par jour : dégivrage,
- *  livraison, service. Alerter dès la première mesure, c'est six fausses
- *  alertes quotidiennes — et un cuisinier qui coupe les notifications dans
- *  la semaine. La fonction est alors morte, et pire que morte : elle ne
- *  préviendra pas le jour où le compresseur lâchera vraiment.
- *
- *  Un dégivrage de congélateur dure vingt à trente minutes. Quarante-cinq
- *  minutes d'écart continu, ce n'est plus un dégivrage.
- */
-static uint16_t minutesAvantAlerte = 30;
-static String   ssid, motDePasse, urlServeur;
-
-static bool appairageEnCours = false;
-static bool clientConnecte   = false;
-
-// ═════════════════════════════════════════════════════════════════════════
-//  MESURE
-// ═════════════════════════════════════════════════════════════════════════
-
-/*  Les trois valeurs que le DS18B20 renvoie quand il va mal :
- *
- *    −127,00  aucun capteur sur le bus (fil coupé, soudure froide)
- *      85,00  valeur de réinitialisation : la conversion n'a pas abouti,
- *             presque toujours une alimentation insuffisante
- *       0,00  bus mal tiré au niveau haut
- *
- *  Les confondre avec de vraies températures, c'est écrire « 85 °C » dans
- *  le registre d'une chambre froide. On les rejette explicitement.
- */
-static bool valeurPlausible(float c) {
-    if (c <= DEVICE_DISCONNECTED_C + 1.0f) return false;   // −127
-    if (fabsf(c - 85.0f) < 0.01f)          return false;   // réinitialisation
-    if (fabsf(c)         < 0.0001f)        return false;   // zéro exact
-    return (c > -55.0f && c < 125.0f);                     // plage du composant
+static void nomSonde(char *sortie, size_t taille) {
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  snprintf(sortie, taille, "HACCP-%02X%02X", mac[4], mac[5]);
 }
 
-/*  Trois conversions, on garde la médiane.
- *
- *  Une seule lecture suffit quand tout va bien ; la médiane élimine le coup
- *  isolé dû à un parasite sur le bus, fréquent avec un câble de plusieurs
- *  mètres dans une cuisine pleine de moteurs.
- *
- *  Résolution 11 bits (0,125 °C) et non 12 : la conversion dure 375 ms au
- *  lieu de 750. Sur trois lectures, c'est une seconde d'éveil économisée à
- *  chaque cycle, et la résolution n'est pas ce qui limite la précision —
- *  c'est la tolérance du composant.
- */
-static EtatMesure mesurer(int16_t& centiemesSortie) {
-    capteur.begin();
-    capteur.setResolution(11);
+/* Le paquet d'annonce ne fait que 31 octets : l'UUID 128 bits en occupe déjà
+   18. Le nom et les données constructeur passent donc dans la réponse au
+   scan, que Chrome fusionne avec l'annonce. */
+static void demarrerAnnonce() {
+  char nom[16];
+  nomSonde(nom, sizeof(nom));
 
-    float lues[3];
-    uint8_t bonnes = 0;
+  BLEDevice::init(nom);
+  /* Avant toute émission : brider la puissance limite le pic de courant, qui
+     est la cause habituelle d'une carte qui redémarre pendant l'annonce. */
+  BLEDevice::setPower(PUISSANCE_BLE);
+  BLEDevice::setMTU(517);
 
-    for (uint8_t i = 0; i < 3; i++) {
-        capteur.requestTemperatures();
-        float c = capteur.getTempCByIndex(0);
-        if (valeurPlausible(c)) lues[bonnes++] = c;
-        delay(20);
+  serveur = BLEDevice::createServer();
+  serveur->setCallbacks(new RappelsServeur());
+
+  BLEService *service = serveur->createService(BLEUUID(UUID_SERVICE), 20, 0);
+
+  carEtat = service->createCharacteristic(
+      UUID_ETAT, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  carEtat->addDescriptor(new BLE2902());
+
+  carHisto = service->createCharacteristic(
+      UUID_HISTORIQUE, BLECharacteristic::PROPERTY_NOTIFY);
+  carHisto->addDescriptor(new BLE2902());
+
+  carCommande = service->createCharacteristic(
+      UUID_COMMANDE, BLECharacteristic::PROPERTY_WRITE);
+  carCommande->setCallbacks(new RappelsCommande());
+
+  publierEtat(false);
+  service->start();
+
+  BLEAdvertisementData annonce;
+  annonce.setFlags(0x06);                          /* découvrable, BLE seul */
+  annonce.setCompleteServices(BLEUUID(UUID_SERVICE));
+
+  /* Données constructeur : la température est lisible dans le résultat de
+     scan, sans même se connecter. */
+  uint8_t brut[9];
+  ecrireU16(brut, 0xFFFF);                         /* identifiant d'usage privé */
+  brut[2] = VERSION_PROTOCOLE;
+  ecrireU16(brut + 3, (uint16_t)rtcDerniere);
+  brut[5] = rtcPile;
+  ecrireU16(brut + 6, rtcAttente);
+  brut[8] = rtcDrapeaux;
+
+  BLEAdvertisementData reponse;
+  reponse.setName(nom);
+  reponse.setManufacturerData(String((char *)brut, sizeof(brut)));
+
+  BLEAdvertising *pub = BLEDevice::getAdvertising();
+  pub->setAdvertisementData(annonce);
+  pub->setScanResponseData(reponse);
+  pub->setScanResponse(true);
+  /* 200 ms : compromis entre la vitesse à laquelle Chrome trouve la sonde et
+     le courant moyen pendant la fenêtre. */
+  pub->setMinInterval(0x0140);
+  pub->setMaxInterval(0x0190);
+  BLEDevice::startAdvertising();
+
+  trace("annonce %s", nom);
+}
+
+static void tenirFenetre(uint32_t dureeS) {
+  finFenetreMs = millis() + dureeS * 1000UL;
+
+  while ((int32_t)(millis() - finFenetreMs) < 0) {
+    if (deversementDemande) {
+      deversementDemande = false;
+      deverserHistorique(deversementDepuis);
     }
+    delay(20);
+  }
 
-    if (bonnes == 0) return MESURE_PANNE;
-
-    // Médiane (tri de trois éléments au plus : un tri à bulles suffit).
-    for (uint8_t i = 0; i < bonnes; i++)
-        for (uint8_t j = i + 1; j < bonnes; j++)
-            if (lues[j] < lues[i]) { float t = lues[i]; lues[i] = lues[j]; lues[j] = t; }
-
-    float retenue = lues[bonnes / 2];
-    int16_t centiemes = (int16_t)lroundf(retenue * 100.0f) + decalage;
-
-    /*  Variation anormale : on marque, on ne jette pas.
-     *
-     *  Dans un flacon de glycol, la température ne peut pas bouger de 5 °C
-     *  en cinq minutes — l'inertie l'interdit. Une telle variation signale
-     *  un capteur qui lâche, pas une chambre froide qui chauffe.
-     *
-     *  Mais écarter la valeur serait pire que la garder : un registre dont
-     *  on efface ce qui dérange ne prouve plus rien. On la marque suspecte,
-     *  l'app l'affiche autrement, et l'opérateur tranche.
-     */
-    EtatMesure etat = MESURE_OK;
-    if (aDejaMesure) {
-        float degresParMinute = fabsf(centiemes - dernierValide) / 100.0f
-                              / (float)periodeMinutes;
-        if (degresParMinute > 1.0f) etat = MESURE_SUSPECTE;
-    }
-
-    dernierValide = centiemes;
-    aDejaMesure   = true;
-    centiemesSortie = centiemes;
-    return etat;
+  if (connecte && serveur) serveur->disconnect(0);
+  delay(60);
+  BLEDevice::deinit(true);
 }
 
-static uint8_t niveauBatterie() {
-    if (BROCHE_BATTERIE == 255) return 0xFF;      // non câblée
+/* ============ Degrés lisibles ============ */
 
-    analogReadResolution(12);
-    analogSetPinAttenuation(BROCHE_BATTERIE, ADC_11db);
-
-    uint32_t somme = 0;
-    for (uint8_t i = 0; i < 8; i++) { somme += analogRead(BROCHE_BATTERIE); delay(2); }
-
-    // Pont diviseur 1:2, référence 3,3 V, cellule lithium 3,0–4,2 V.
-    float tension = (somme / 8.0f) * (3.3f / 4095.0f) * 2.0f;
-    float part    = (tension - 3.0f) / (4.2f - 3.0f);
-    return (uint8_t)constrain(part * 100.0f, 0.0f, 100.0f);
+/* La température circule partout en centièmes entiers — jamais de virgule
+   flottante, voir PROTOCOLE-HTTP.md § 7. Mais une notification qui annonce
+   « 1863 » sur un téléphone ne sert à personne : on convertit ici, au dernier
+   moment, et sans flottant. */
+#if ALERTE_WIFI || PORTAIL_WIFI
+static void centiEnTexte(int16_t centi, char *sortie, size_t taille) {
+  if (centi == TEMPERATURE_INVALIDE) {
+    snprintf(sortie, taille, "capteur muet");
+    return;
+  }
+  int32_t a = centi < 0 ? -(int32_t)centi : (int32_t)centi;
+  snprintf(sortie, taille, "%s%ld,%02ld", centi < 0 ? "-" : "",
+           (long)(a / 100), (long)(a % 100));
 }
+#endif
 
-// ═════════════════════════════════════════════════════════════════════════
-//  SURVEILLANCE DES SEUILS
-// ═════════════════════════════════════════════════════════════════════════
+/* ============ Alerte Wi-Fi ============ */
 
-static bool surveillanceActive() {
-    return seuilMin != SEUIL_ABSENT && seuilMax != SEUIL_ABSENT;
-}
+#if ALERTE_WIFI
+/* N'allume le Wi-Fi que pour une alerte réelle. En marche normale, la radio
+   Wi-Fi n'est jamais alimentée : elle ne coûte rien. */
+/* Renvoie vrai si ntfy a réellement accepté le message. Ça compte : une alerte
+   perdue ne doit pas être comptée comme envoyée, sinon la sonde se tairait deux
+   heures sur un congélateur en train de lâcher. */
+static bool pousserAlerte(const char *titre, const char *corps, const char *priorite) {
+  bool reussi = false;
 
-static bool horsPlage(int16_t centiemes) {
-    if (!surveillanceActive()) return false;
-    return centiemes < seuilMin || centiemes > seuilMax;
-}
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_MDP);
 
-/// Vrai quand l'écart dure depuis assez longtemps pour ne plus être un
-/// dégivrage ni une porte ouverte.
-static bool alerteConfirmee() {
-    if (!surveillanceActive() || cyclesHorsPlage == 0) return false;
-    uint32_t minutes = (uint32_t)cyclesHorsPlage * periodeMinutes;
-    return minutes >= minutesAvantAlerte;
-}
+  uint32_t debut = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - debut < 15000UL) delay(150);
 
-/*  Quand ça va mal, la sonde se presse.
- *
- *  Elle mesure toutes les minutes au lieu de cinq et diffuse dix secondes au
- *  lieu de trois : le téléphone qui passe dans le couloir a bien plus de
- *  chances de l'entendre, et l'alerte arrive avec des minutes d'avance au
- *  lieu de dizaines. Le surcoût en énergie n'existe que pendant l'incident,
- *  c'est-à-dire quelques heures par an.
- */
-static uint16_t periodeCourante() {
-    return horsPlage(dernierValide) ? PERIODE_ALERTE_MIN : periodeMinutes;
-}
+  if (WiFi.status() == WL_CONNECTED) {
+    /* Une URL https ne suffit pas : HTTPClient::begin(url) seul ne sait pas
+       ouvrir de connexion chiffrée, et la requête échoue sans explication. Il
+       faut lui passer un client TLS explicite.
 
-// ═════════════════════════════════════════════════════════════════════════
-//  TAMPON
-// ═════════════════════════════════════════════════════════════════════════
-
-static void enregistrer(int16_t centiemes, EtatMesure etat) {
-    tampon[tete] = { horloge, centiemes, (uint8_t)etat, 0 };
-    tete = (tete + 1) % CAPACITE_TAMPON;
-    if (nbEnregistrements < CAPACITE_TAMPON) nbEnregistrements++;
-    sequence++;
-}
-
-/// Parcourt le tampon du plus ancien au plus récent.
-static const Enregistrement& enregistrementAt(uint16_t i) {
-    uint16_t debut = (tete + CAPACITE_TAMPON - nbEnregistrements) % CAPACITE_TAMPON;
-    return tampon[(debut + i) % CAPACITE_TAMPON];
-}
-
-// ═════════════════════════════════════════════════════════════════════════
-//  DIFFUSION BLE
-//
-//  Trame d'annonce, 31 octets au maximum :
-//
-//      drapeaux                       3
-//      données de service 0xFFE0     16   (1+1+2 + 12 utiles)
-//      ──────────────────────────────────
-//                                    19   — il reste de la marge
-//
-//  Le nom passe dans la réponse au scan, qui dispose de ses propres
-//  31 octets. Le mettre dans l'annonce la ferait déborder.
-//
-//  Les douze octets utiles :
-//
-//      [0]      version du format
-//      [1]      drapeaux : b0 appairage · b1 Wi-Fi réglé · b2 arriéré
-//      [2..3]   température ×100, entier signé, gros-boutiste
-//      [4..7]   numéro de séquence
-//      [8..9]   enregistrements en mémoire
-//      [10]     batterie en %, 0xFF si inconnue
-//      [11]     état de la dernière mesure
-// ═════════════════════════════════════════════════════════════════════════
-
-static void diffuser(int16_t centiemes, EtatMesure etat, bool enAppairage) {
-    BLEDevice::init(NOM_SONDE);
-
-    uint8_t drapeaux = 0;
-    if (enAppairage)            drapeaux |= 0x01;
-    if (ssid.length() > 0)      drapeaux |= 0x02;
-    if (nbEnregistrements)      drapeaux |= 0x04;
-    if (horsPlage(centiemes))   drapeaux |= 0x08;   // écart en cours
-    if (alerteConfirmee())      drapeaux |= 0x10;   // écart qui dure
-    if (surveillanceActive())   drapeaux |= 0x20;   // seuils posés
-
-    uint8_t p[12];
-    p[0]  = 1;
-    p[1]  = drapeaux;
-    p[2]  = (uint8_t)((centiemes >> 8) & 0xFF);
-    p[3]  = (uint8_t)( centiemes       & 0xFF);
-    p[4]  = (uint8_t)((sequence >> 24) & 0xFF);
-    p[5]  = (uint8_t)((sequence >> 16) & 0xFF);
-    p[6]  = (uint8_t)((sequence >>  8) & 0xFF);
-    p[7]  = (uint8_t)( sequence        & 0xFF);
-    p[8]  = (uint8_t)((nbEnregistrements >> 8) & 0xFF);
-    p[9]  = (uint8_t)( nbEnregistrements       & 0xFF);
-    p[10] = niveauBatterie();
-    p[11] = (uint8_t)etat;
-
-    BLEAdvertisementData annonce;
-    annonce.setFlags(0x06);                      // découvrable, BLE seul
-    annonce.setServiceData(BLEUUID((uint16_t)UUID_SERVICE_DIFFUSION),
-                           std::string((char*)p, sizeof(p)));
-
-    BLEAdvertisementData reponse;
-    reponse.setName(NOM_SONDE);
-
-    BLEAdvertising* pub = BLEDevice::getAdvertising();
-    pub->setAdvertisementData(annonce);
-    pub->setScanResponseData(reponse);
-    pub->setMinInterval(0x00A0);                 // 100 ms
-    pub->setMaxInterval(0x00F0);                 // 150 ms
-    pub->start();
-}
-
-// ═════════════════════════════════════════════════════════════════════════
-//  SERVICE DE CONFIGURATION — seulement pendant la fenêtre d'appairage
-//
-//  Le mot de passe du Wi-Fi transite ici. La vraie barrière n'est pas
-//  cryptographique, elle est physique : le service n'existe que deux minutes
-//  après un appui sur le bouton de la sonde. Qui n'a pas la sonde en main
-//  n'a rien à écrire.
-// ═════════════════════════════════════════════════════════════════════════
-
-class EcouteConnexion : public BLEServerCallbacks {
-    void onConnect(BLEServer*) override    { clientConnecte = true;  }
-    void onDisconnect(BLEServer*) override { clientConnecte = false; }
-};
-
-/*  Réglages reçus en TLV : [type][longueur][valeur…]
- *
- *      1  SSID                       5  URL du serveur
- *      2  mot de passe               6  vider le tampon
- *      3  période en minutes
- *      4  décalage ×100 (16 bits signés)
- */
-class EcouteReglages : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic* c) override {
-        std::string v = c->getValue();
-        const uint8_t* o = (const uint8_t*)v.data();
-        size_t n = v.size(), i = 0;
-
-        reglages.begin("sonde", false);
-
-        while (i + 2 <= n) {
-            uint8_t type = o[i], lg = o[i + 1];
-            i += 2;
-            if (i + lg > n) break;
-
-            switch (type) {
-                case 1: ssid = String((const char*)(o + i), lg);
-                        reglages.putString("ssid", ssid); break;
-                case 2: motDePasse = String((const char*)(o + i), lg);
-                        reglages.putString("mdp", motDePasse); break;
-                case 3: if (lg >= 2) {
-                            periodeMinutes = (o[i] << 8) | o[i + 1];
-                            periodeMinutes = constrain(periodeMinutes, 1, 240);
-                            reglages.putUShort("periode", periodeMinutes);
-                        } break;
-                case 4: if (lg >= 2) {
-                            decalage = (int16_t)((o[i] << 8) | o[i + 1]);
-                            reglages.putShort("decalage", decalage);
-                        } break;
-                case 5: urlServeur = String((const char*)(o + i), lg);
-                        reglages.putString("url", urlServeur); break;
-                case 6: nbEnregistrements = 0; tete = 0; break;
-                case 7: if (lg >= 2) {
-                            seuilMin = (int16_t)((o[i] << 8) | o[i + 1]);
-                            reglages.putShort("smin", seuilMin);
-                        } break;
-                case 8: if (lg >= 2) {
-                            seuilMax = (int16_t)((o[i] << 8) | o[i + 1]);
-                            reglages.putShort("smax", seuilMax);
-                        } break;
-                case 9: if (lg >= 2) {
-                            minutesAvantAlerte = (o[i] << 8) | o[i + 1];
-                            reglages.putUShort("grace", minutesAvantAlerte);
-                        } break;
-            }
-            i += lg;
-        }
-
-        reglages.end();
-    }
-};
-
-/*  L'historique part par paquets de vingt enregistrements, du plus ancien au
- *  plus récent, puis un paquet vide pour dire que c'est fini.
- *
- *  Chaque enregistrement, huit octets :
- *      [0..3] âge en secondes AU MOMENT DE L'ENVOI
- *      [4..5] température ×100
- *      [6]    état
- *      [7]    réservé
- *
- *  C'est bien un âge, pas une date : le téléphone fera « maintenant moins
- *  l'âge ». La sonde n'a aucune idée de l'heure qu'il est, et c'est voulu.
- */
-static void envoyerHistorique(BLECharacteristic* carac) {
-    const uint8_t PAR_PAQUET = 20;
-    uint8_t paquet[PAR_PAQUET * 8];
-
-    for (uint16_t debut = 0; debut < nbEnregistrements; debut += PAR_PAQUET) {
-        uint8_t combien = min((uint16_t)PAR_PAQUET, (uint16_t)(nbEnregistrements - debut));
-
-        for (uint8_t k = 0; k < combien; k++) {
-            const Enregistrement& e = enregistrementAt(debut + k);
-            uint32_t age = horloge - e.instant;
-            uint8_t* d = paquet + k * 8;
-            d[0] = (age >> 24) & 0xFF;  d[1] = (age >> 16) & 0xFF;
-            d[2] = (age >>  8) & 0xFF;  d[3] =  age        & 0xFF;
-            d[4] = (e.centiemes >> 8) & 0xFF;
-            d[5] =  e.centiemes       & 0xFF;
-            d[6] = e.etat;
-            d[7] = 0;
-        }
-
-        carac->setValue(paquet, combien * 8);
-        carac->notify();
-        delay(30);                   // laisse le téléphone suivre
-    }
-
-    carac->setValue((uint8_t*)"", 0);   // fin de l'historique
-    carac->notify();
-}
-
-static void ouvrirAppairage() {
-    BLEDevice::init(NOM_SONDE);
-
-    BLEServer* serveur = BLEDevice::createServer();
-    serveur->setCallbacks(new EcouteConnexion());
-
-    BLEService* service = serveur->createService(UUID_SERVICE_CONFIG);
-
-    BLECharacteristic* cReglages = service->createCharacteristic(
-        UUID_CARAC_REGLAGES, BLECharacteristic::PROPERTY_WRITE);
-    cReglages->setCallbacks(new EcouteReglages());
-
-    BLECharacteristic* cHistorique = service->createCharacteristic(
-        UUID_CARAC_HISTORIQUE, BLECharacteristic::PROPERTY_NOTIFY);
-    cHistorique->addDescriptor(new BLE2902());
-
-    BLECharacteristic* cEtat = service->createCharacteristic(
-        UUID_CARAC_ETAT, BLECharacteristic::PROPERTY_READ);
-
-    // Identité et réglages courants, pour que l'app affiche l'existant.
-    uint8_t etat[18];
-    etat[0] = 1;
-    etat[1] = (NUMERO_SERIE >> 24) & 0xFF;  etat[2] = (NUMERO_SERIE >> 16) & 0xFF;
-    etat[3] = (NUMERO_SERIE >>  8) & 0xFF;  etat[4] =  NUMERO_SERIE        & 0xFF;
-    etat[5] = (periodeMinutes >> 8) & 0xFF; etat[6] = periodeMinutes & 0xFF;
-    etat[7] = (decalage >> 8) & 0xFF;       etat[8] = decalage & 0xFF;
-    etat[9] = niveauBatterie();
-    etat[10] = (nbEnregistrements >> 8) & 0xFF;
-    etat[11] =  nbEnregistrements       & 0xFF;
-    etat[12] = (seuilMin >> 8) & 0xFF;      etat[13] = seuilMin & 0xFF;
-    etat[14] = (seuilMax >> 8) & 0xFF;      etat[15] = seuilMax & 0xFF;
-    etat[16] = (minutesAvantAlerte >> 8) & 0xFF;
-    etat[17] =  minutesAvantAlerte       & 0xFF;
-    cEtat->setValue(etat, sizeof(etat));
-
-    service->start();
-
-    BLEAdvertisementData annonce;
-    annonce.setFlags(0x06);
-    annonce.setCompleteServices(BLEUUID(UUID_SERVICE_CONFIG));
-
-    BLEAdvertisementData reponse;
-    reponse.setName(NOM_SONDE);
-
-    BLEAdvertising* pub = BLEDevice::getAdvertising();
-    pub->setAdvertisementData(annonce);
-    pub->setScanResponseData(reponse);
-    pub->start();
-
-    // Deux minutes d'attente, prolongées tant qu'un téléphone est connecté.
-    uint32_t debut = millis();
-    while (millis() - debut < FENETRE_APPAIRAGE_S * 1000UL || clientConnecte) {
-        if (clientConnecte && nbEnregistrements) {
-            envoyerHistorique(cHistorique);
-            while (clientConnecte) delay(200);
-        }
-        delay(200);
-    }
-}
-
-// ═════════════════════════════════════════════════════════════════════════
-//  ENVOI WI-FI — une fois par heure, jamais à chaque mesure
-// ═════════════════════════════════════════════════════════════════════════
-
-static bool envoyerParWifi() {
-    if (ssid.length() == 0 || urlServeur.length() == 0) return false;
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid.c_str(), motDePasse.c_str());
-
-    uint32_t debut = millis();
-    while (WiFi.status() != WL_CONNECTED) {
-        if (millis() - debut > 12000) {            // chambre froide fermée
-            WiFi.disconnect(true, true);
-            WiFi.mode(WIFI_OFF);
-            return false;
-        }
-        delay(200);
-    }
-
-    String corps = "{\"sonde\":\"" + String(NUMERO_SERIE, HEX) + "\",\"releves\":[";
-    for (uint16_t i = 0; i < nbEnregistrements; i++) {
-        const Enregistrement& e = enregistrementAt(i);
-        if (i) corps += ",";
-        corps += "{\"age\":" + String(horloge - e.instant)
-              +  ",\"c\":"   + String(e.centiemes)
-              +  ",\"e\":"   + String(e.etat) + "}";
-    }
-    corps += "],\"batterie\":" + String(niveauBatterie()) + "}";
+       setInsecure() n'authentifie pas le serveur. C'est un choix assumé :
+       vérifier le certificat demanderait d'embarquer une autorité de
+       certification et de la tenir à jour dans une sonde censée vivre des
+       années sans maintenance. Le risque encouru est qu'un intrus sur le
+       réseau puisse intercepter ou falsifier un message disant qu'un
+       congélateur est trop chaud — pas un secret d'exploitation. */
+    WiFiClientSecure client;
+    client.setInsecure();
 
     HTTPClient http;
+    http.setConnectTimeout(8000);
     http.setTimeout(8000);
-    http.begin(urlServeur);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.POST(corps);
-    http.end();
-
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
-
-    // Le tampon n'est vidé que sur un accusé franc. Un doute, et on garde :
-    // une mesure envoyée deux fois se dédoublonne, une mesure perdue, non.
-    if (code >= 200 && code < 300) {
-        nbEnregistrements = 0;
-        tete = 0;
-        return true;
+    /* L'adresse complète dans la trace : c'est elle qui rend visible un sujet
+       mal saisi. « alerte poussee, code http 200 » sur une adresse fausse a
+       exactement l'air d'un succès. */
+    trace("alerte vers %s", "https://ntfy.sh/" NTFY_SUJET);
+    if (http.begin(client, "https://ntfy.sh/" NTFY_SUJET)) {
+      http.addHeader("Title", titre);
+      http.addHeader("Priority", priorite);
+      http.addHeader("Tags", "warning,thermometer");
+      int code = http.POST((uint8_t *)corps, strlen(corps));
+      http.end();
+      trace("alerte poussee, code http %d", code);   /* 200 = accepte */
+      if (code >= 200 && code < 300) reussi = true;
+    } else {
+      trace("ouverture https impossible");
     }
-    return false;
+  } else {
+    trace("wifi indisponible (etat %d)", (int)WiFi.status());
+#if TRACE
+    /* La vraie question quand ça échoue : la sonde voit-elle seulement le
+       réseau ? Un ESP32 ne capte QUE le 2,4 GHz — un réseau diffusé en 5 GHz
+       sous ce nom lui est totalement invisible, et l'échec ressemble alors
+       trait pour trait à un mot de passe faux.
+       Le chiffrement compte aussi : 6 = WPA3 seul, que l'ESP32 ne sait pas
+       toujours négocier. 3, 4 ou 7 passent. */
+    int vus = WiFi.scanNetworks();
+    trace("reseaux 2,4 GHz a portee : %d", vus);
+    for (int i = 0; i < vus && i < 12; i++) {
+      trace("  \"%s\"  %d dBm  chiffrement %d%s",
+            WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i),
+            (int)WiFi.encryptionType(i),
+            WiFi.SSID(i) == WIFI_SSID ? "   <-- le votre" : "");
+    }
+    if (vus == 0) trace("aucun reseau vu : antenne ou environnement");
+    WiFi.scanDelete();
+#endif
+  }
+
+  /* Un seul appel : le premier « true » coupe déjà la radio. Y ajouter un
+     WiFi.mode(WIFI_OFF) faisait apparaître ESP_ERR_WIFI_STOP_STATE dans la
+     trace — voir le même correctif dans tenirPortail(). */
+  WiFi.disconnect(true, true);
+  return reussi;
 }
 
-// ═════════════════════════════════════════════════════════════════════════
-//  CYCLE
-// ═════════════════════════════════════════════════════════════════════════
+/* Une alerte partie se tait deux heures. Une alerte ratée doit repartir au
+   prochain relevé — mais pas indéfiniment : si le réseau est durablement absent,
+   rallumer le Wi-Fi 48 fois par jour viderait les piles en quelques semaines pour
+   rien. Trois essais, puis on attend comme si elle était passée. */
+static void alerteTentee(bool reussi) {
+  if (reussi) {
+    rtcDerniereAlerte = rtcTics;
+    rtcEchecsAlerte   = 0;
+    return;
+  }
+  if (rtcEchecsAlerte < 255) rtcEchecsAlerte++;
+  trace("alerte ratee (%u essai%s)", (unsigned)rtcEchecsAlerte,
+        rtcEchecsAlerte > 1 ? "s" : "");
+  if (rtcEchecsAlerte >= 3) {
+    trace("reseau durablement absent, mise au repos");
+    rtcDerniereAlerte = rtcTics;
+    rtcEchecsAlerte   = 0;
+  }
+}
+
+static void examinerAlertes(int16_t centi) {
+  bool horsSeuil = (centi != TEMPERATURE_INVALIDE) &&
+                   (centi < rtcSeuilMin || centi > rtcSeuilMax);
+
+  if (horsSeuil) { if (rtcHorsSeuil < 255) rtcHorsSeuil++; }
+  else           { rtcHorsSeuil = 0; }
+
+  bool repos = (rtcDerniereAlerte != 0) &&
+               (rtcTics - rtcDerniereAlerte < (uint32_t)ALERTE_REPOS_MINUTES * 60UL);
+
+  /* Sans ça, une alerte qui ne part pas laisse le programme muet, et on ne sait
+     pas s'il a décidé de se taire ou s'il n'a jamais tourné. */
+  trace("alertes: hors seuils %u/%u, pile %u%%, repos %d",
+        (unsigned)rtcHorsSeuil, (unsigned)ALERTE_MESURES_CONSECUTIVES,
+        (unsigned)rtcPile, (int)repos);
+
+  if (repos) return;
+
+  char corps[200];
+
+  if (rtcHorsSeuil >= ALERTE_MESURES_CONSECUTIVES) {
+    char t[16], tmin[16], tmax[16];
+    centiEnTexte(centi, t, sizeof(t));
+    centiEnTexte(rtcSeuilMin, tmin, sizeof(tmin));
+    centiEnTexte(rtcSeuilMax, tmax, sizeof(tmax));
+    snprintf(corps, sizeof(corps),
+             "%s : %s C depuis %u releves (seuils %s a %s C). Verifier l'enceinte.",
+             rtcNom, t, rtcHorsSeuil, tmin, tmax);
+    alerteTentee(pousserAlerte("Temperature non conforme", corps, "urgent"));
+    return;
+  }
+
+  if (rtcPile < PILE_FAIBLE_PCT) {
+    snprintf(corps, sizeof(corps),
+             "%s : pile a %u%% (%u mV). Prevoir le remplacement des piles.",
+             rtcNom, rtcPile, rtcTension);
+    alerteTentee(pousserAlerte("Pile de sonde faible", corps, "default"));
+  }
+}
+#endif
+
+/* ============ Portail Wi-Fi ============ */
+
+/* Le même principe qu'une petite caméra d'inspection : l'appareil porte son
+   propre réseau (ou rejoint celui de la maison), on s'y connecte, on lit en
+   direct, et rien n'est enregistré ailleurs.
+ *
+ * La différence avec une caméra, et c'est elle qui dicte tout le reste : une
+ * caméra sert deux minutes puis retourne dans son tiroir. Une sonde HACCP doit
+ * tenir des mois sur des piles. Le portail ne peut donc pas rester allumé — il
+ * s'ouvre à la demande, sur l'aimant, et se referme dès que l'application a
+ * fini. D'où PORTAIL_ARRET_APRES_ACQUIT : une consultation de vingt secondes
+ * coûte vingt secondes de radio, pas trois minutes.
+ *
+ * Le contrat HTTP est décrit dans ../../PROTOCOLE-HTTP.md. Toute modification
+ * du format JSON doit y être reportée.
+ */
+
+#if PORTAIL_WIFI
+
+static WebServer  portail(80);
+static bool       portailOuvert = false;
+static bool       portailFini   = false;   /* l'application a acquitté       */
+static uint32_t   portailFinMs  = 0;
+
+/* Le libellé d'emplacement est modifiable à distance — commande 0x08 en
+   Bluetooth. Un guillemet ou une barre oblique inverse dedans casserait le JSON
+   de toutes les requêtes suivantes, et la synchronisation avec lui, jusqu'à ce
+   que quelqu'un comprenne pourquoi. On échappe donc, plutôt que de faire
+   confiance à ce que la sonde a bien voulu qu'on lui écrive.
+   Les octets de contrôle sont remplacés par un espace : les guillemets \uXXXX
+   coûteraient six octets là où le libellé n'en a que seize. */
+static void jsonTexte(const char *entree, char *sortie, size_t taille) {
+  size_t j = 0;
+  for (size_t i = 0; entree[i] && j + 2 < taille; i++) {
+    unsigned char c = (unsigned char)entree[i];
+    if (c == '"' || c == '\\') { sortie[j++] = '\\'; sortie[j++] = (char)c; }
+    else if (c < 0x20)           { sortie[j++] = ' '; }
+    else                         { sortie[j++] = (char)c; }
+  }
+  sortie[j] = '\0';
+}
+
+/* Même raison, autre langage : un « < » dans le libellé transformerait la page
+   de secours en balise ouverte. */
+static void htmlTexte(const char *entree, char *sortie, size_t taille) {
+  static const char *codes[] = { "&lt;", "&gt;", "&amp;", "&quot;" };
+  static const char  bruts[] = { '<', '>', '&', '"' };
+  size_t j = 0;
+  for (size_t i = 0; entree[i]; i++) {
+    const char *remplacement = nullptr;
+    for (int k = 0; k < 4; k++) if (entree[i] == bruts[k]) remplacement = codes[k];
+    if (remplacement) {
+      size_t n = strlen(remplacement);
+      if (j + n >= taille) break;
+      memcpy(sortie + j, remplacement, n);
+      j += n;
+    } else {
+      if (j + 1 >= taille) break;
+      sortie[j++] = entree[i];
+    }
+  }
+  sortie[j] = '\0';
+}
+
+/* Une mesure ratée se dit « null » en JSON, pas -32768. */
+static const char *centiJson(int16_t centi, char *tampon, size_t taille) {
+  if (centi == TEMPERATURE_INVALIDE) return "null";
+  snprintf(tampon, taille, "%d", (int)centi);
+  return tampon;
+}
+
+static void entetesPortail() {
+#if TRACE
+  trace("portail: requete %s", portail.uri().c_str());
+#endif
+  /* Sans ça, une page web servie depuis une autre origine — la fiche du petit
+     déjeuner publiée sur GitHub Pages, par exemple — ne pourrait pas lire la
+     réponse. Une application native n'en a pas besoin, un navigateur si. */
+  portail.sendHeader("Access-Control-Allow-Origin", "*");
+  portail.sendHeader("Cache-Control", "no-store");
+}
+
+static void servirEtat() {
+  char nom[16];
+  nomSonde(nom, sizeof(nom));
+
+  char tampon[12];
+  char lieu[40];                 /* 16 caractères, tous échappés : 32 + marge */
+  jsonTexte(rtcNom, lieu, sizeof(lieu));
+  char corps[480];
+  snprintf(corps, sizeof(corps),
+    "{\"version\":%u,"
+    "\"sonde\":\"%s\","
+    "\"emplacement\":\"%s\","
+    "\"centi\":%s,"
+    "\"capteur_ok\":%s,"
+    "\"pile\":%u,"
+    "\"tension_mv\":%u,"
+    "\"tics\":%lu,"
+    "\"unix_ref\":%lu,"
+    "\"intervalle_min\":%u,"
+    "\"attente\":%u,"
+    "\"offset_centi\":%d,"
+    "\"seuil_min_centi\":%d,"
+    "\"seuil_max_centi\":%d,"
+    "\"drapeaux\":%u,"
+    "\"alerte\":%s,"
+    "\"pile_faible\":%s,"
+    "\"tampon_plein\":%s,"
+    "\"reveil_manuel\":%s}",
+    (unsigned)VERSION_PROTOCOLE, nom, lieu,
+    /* Un capteur muet vaut null, jamais -32768 : un client qui oublierait de
+       vérifier tracerait une chambre froide à -327,68 °C. En JSON, l'absence de
+       mesure se dit avec le mot du langage. */
+    centiJson(rtcDerniere, tampon, sizeof(tampon)),
+    rtcDerniere == TEMPERATURE_INVALIDE ? "false" : "true",
+    (unsigned)rtcPile, (unsigned)rtcTension,
+    (unsigned long)rtcTics, (unsigned long)rtcUnixRef,
+    (unsigned)rtcIntervalle, (unsigned)rtcAttente,
+    (int)rtcOffset, (int)rtcSeuilMin, (int)rtcSeuilMax,
+    (unsigned)rtcDrapeaux,
+    (rtcDrapeaux & DRAPEAU_ALERTE_T)      ? "true" : "false",
+    (rtcDrapeaux & DRAPEAU_PILE_FAIBLE)   ? "true" : "false",
+    (rtcDrapeaux & DRAPEAU_TAMPON_PLEIN)  ? "true" : "false",
+    (rtcDrapeaux & DRAPEAU_REVEIL_MANUEL) ? "true" : "false");
+
+  entetesPortail();
+  portail.send(200, "application/json", corps);
+}
+
+/* L'historique peut faire plusieurs dizaines de milliers d'octets : on
+   l'envoie en morceaux plutôt que de le fabriquer entier en mémoire. */
+static void servirReleves() {
+  char nom[16];
+  nomSonde(nom, sizeof(nom));
+
+  entetesPortail();
+  portail.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  portail.send(200, "application/json", "");
+
+  char tete[200];
+  snprintf(tete, sizeof(tete),
+    "{\"version\":%u,\"sonde\":\"%s\",\"tics\":%lu,\"nombre\":%u,\"releves\":[",
+    (unsigned)VERSION_PROTOCOLE, nom, (unsigned long)rtcTics, (unsigned)rtcAttente);
+  portail.sendContent(tete);
+
+  String lot;
+  lot.reserve(1024);
+  for (uint16_t i = 0; i < rtcAttente; i++) {
+    const Releve *r = releveEnAttente(i);
+    char tampon[12], ligne[150];
+    snprintf(ligne, sizeof(ligne),
+      "%s{\"index\":%u,\"tics\":%lu,\"centi\":%s,\"capteur_ok\":%s,"
+      "\"pile\":%u,\"drapeaux\":%u}",
+      i ? "," : "", (unsigned)i, (unsigned long)r->tics,
+      centiJson(r->centi, tampon, sizeof(tampon)),
+      r->centi == TEMPERATURE_INVALIDE ? "false" : "true",
+      (unsigned)r->pile, (unsigned)r->drapeaux);
+    lot += ligne;
+    if (lot.length() > 768) { portail.sendContent(lot); lot = ""; }
+  }
+  if (lot.length()) portail.sendContent(lot);
+
+  portail.sendContent("]}");
+  portail.sendContent("");
+  trace("portail: %u releves servis", (unsigned)rtcAttente);
+}
+
+/* Acquittement. C'est la seule requête qui fait perdre des données à la sonde :
+   elle ne doit donc arriver qu'après écriture chez le client. Même contrat
+   qu'en Bluetooth (commande 0x03). */
+static void servirAcquitter() {
+  if (!portail.hasArg("jusqua")) {
+    entetesPortail();
+    portail.send(400, "application/json", "{\"erreur\":\"jusqua manquant\"}");
+    return;
+  }
+  long jusqua = portail.arg("jusqua").toInt();
+  if (jusqua < 0 || jusqua >= (long)rtcAttente) {
+    entetesPortail();
+    portail.send(409, "application/json", "{\"erreur\":\"index hors des relevés en attente\"}");
+    return;
+  }
+
+  acquitter((uint16_t)jusqua);
+
+  char corps[80];
+  snprintf(corps, sizeof(corps), "{\"acquitte\":true,\"attente\":%u}", (unsigned)rtcAttente);
+  entetesPortail();
+  portail.send(200, "application/json", corps);
+
+#if PORTAIL_ARRET_APRES_ACQUIT
+  /* Le travail est fait : on coupe la radio sans attendre le plafond. C'est ce
+     qui rend le portail compatible avec des mois d'autonomie. */
+  portailFini = true;
+#endif
+}
+
+static void servirHeure() {
+  if (!portail.hasArg("unix")) {
+    entetesPortail();
+    portail.send(400, "application/json", "{\"erreur\":\"unix manquant\"}");
+    return;
+  }
+  rtcUnixRef   = (uint32_t)strtoul(portail.arg("unix").c_str(), nullptr, 10);
+  rtcDrapeaux |= DRAPEAU_HORLOGE_OK;
+
+  char corps[96];
+  snprintf(corps, sizeof(corps), "{\"unix_ref\":%lu,\"tics\":%lu}",
+           (unsigned long)rtcUnixRef, (unsigned long)rtcTics);
+  entetesPortail();
+  portail.send(200, "application/json", corps);
+}
+
+static void servirEtalonner() {
+  if (!portail.hasArg("centi")) {
+    entetesPortail();
+    portail.send(400, "application/json", "{\"erreur\":\"centi manquant\"}");
+    return;
+  }
+  long v = portail.arg("centi").toInt();
+  if (v < -5000 || v > 5000) {
+    entetesPortail();
+    portail.send(400, "application/json", "{\"erreur\":\"offset invalide\"}");
+    return;
+  }
+  rtcOffset = (int16_t)v;
+  reglagesEnregistrer();
+
+  char corps[64];
+  snprintf(corps, sizeof(corps), "{\"offset_centi\":%d}", (int)rtcOffset);
+  entetesPortail();
+  portail.send(200, "application/json", corps);
+}
+
+static void servirProlonger() {
+  portailFini  = false;
+  portailFinMs = millis() + 300000UL;   /* cinq minutes, comme la commande 0x07 */
+  entetesPortail();
+  portail.send(200, "application/json", "{\"prolonge_s\":300}");
+  trace("portail prolonge");
+}
+
+/* Page lisible dans un navigateur. Elle n'est pas là pour faire joli : elle
+   permet de vérifier la sonde depuis n'importe quel téléphone, sans aucune
+   application — y compris depuis Safari sur iPhone, ce que le Bluetooth web ne
+   permettra jamais. */
+static void servirAccueil() {
+  char nom[16], t[16];
+  nomSonde(nom, sizeof(nom));
+  centiEnTexte(rtcDerniere, t, sizeof(t));
+
+  String page;
+  page.reserve(1600);
+  page += F("<!doctype html><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Sonde ");
+  page += nom;
+  page += F("</title><style>"
+            "body{font:16px/1.5 -apple-system,system-ui,sans-serif;margin:0;"
+            "padding:24px;background:#f6f6f4;color:#1a1a18}"
+            "h1{font-size:1.1rem;margin:0 0 4px}"
+            ".t{font-size:3rem;font-weight:600;margin:16px 0 4px}"
+            ".a{color:#a4262c}small{color:#6a6a66}"
+            "table{border-collapse:collapse;margin-top:20px;width:100%}"
+            "td{padding:4px 0;border-bottom:1px solid #e3e3e0}"
+            "td+td{text-align:right;font-variant-numeric:tabular-nums}"
+            "</style>");
+  char lieu[80];
+  htmlTexte(rtcNom, lieu, sizeof(lieu));
+  page += F("<h1>");
+  page += lieu;
+  page += F("</h1><small>");
+  page += nom;
+  page += F("</small><div class='t");
+  if (rtcDrapeaux & DRAPEAU_ALERTE_T) page += F(" a");
+  page += F("'>");
+  page += t;
+  page += F(" °C</div>");
+  if (rtcDrapeaux & DRAPEAU_ALERTE_T) page += F("<div class=a>Hors des seuils</div>");
+
+  char lignes[560];
+  snprintf(lignes, sizeof(lignes),
+    "<table>"
+    "<tr><td>Pile</td><td>%u %% (%u mV)</td></tr>"
+    "<tr><td>Relevés en attente</td><td>%u</td></tr>"
+    "<tr><td>Intervalle</td><td>%u min</td></tr>"
+    "<tr><td>Seuils</td><td>%d à %d centi-°C</td></tr>"
+    "<tr><td>Étalonnage</td><td>%d centi-°C</td></tr>"
+    "<tr><td>Horloge interne</td><td>%lu s</td></tr>"
+    "</table>",
+    (unsigned)rtcPile, (unsigned)rtcTension, (unsigned)rtcAttente,
+    (unsigned)rtcIntervalle, (int)rtcSeuilMin, (int)rtcSeuilMax,
+    (int)rtcOffset, (unsigned long)rtcTics);
+  page += lignes;
+  page += F("<p><small>Relevés bruts : <a href=/releves>/releves</a> · "
+            "État : <a href=/etat>/etat</a></small>");
+
+  entetesPortail();
+  portail.send(200, "text/html; charset=utf-8", page);
+}
+
+/* iOS et Android testent tout réseau rejoint en appelant une page connue. Sans
+   réponse, iOS affiche « Aucune connexion Internet » et peut quitter le réseau
+   au milieu d'une lecture. On répond donc exactement ce qu'il attend.
+   La sonde ne prétend pas donner accès à Internet : elle dit que le lien
+   fonctionne, ce qui est vrai pour ce qu'on lui demande. */
+static void servirInconnu() {
+#if PORTAIL_REPONDRE_CAPTIF
+  String hote = portail.hostHeader();
+  if (hote.indexOf("captive.apple.com") >= 0 ||
+      hote.indexOf("connectivitycheck") >= 0 ||
+      hote.indexOf("gstatic.com")       >= 0 ||
+      hote.indexOf("msftconnecttest")   >= 0) {
+    portail.send(200, "text/html",
+      F("<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"));
+    return;
+  }
+#endif
+  entetesPortail();
+  portail.send(404, "application/json", "{\"erreur\":\"inconnu\"}");
+}
+
+static void demarrerPortail() {
+  char nom[16];
+  nomSonde(nom, sizeof(nom));
+
+#if PORTAIL_MODE == PORTAIL_AP
+  char ssid[24];
+  snprintf(ssid, sizeof(ssid), "SONDE-%s", nom + 6);   /* SONDE-C456 */
+  WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(ssid, PORTAIL_MDP)) {
+    trace("portail: softAP refuse (mot de passe de moins de 8 caracteres ?)");
+    WiFi.mode(WIFI_OFF);
+    return;
+  }
+  /* Après softAP() et pas avant : le pilote Wi-Fi doit tourner, sinon le
+     réglage est ignoré sans rien dire. */
+  WiFi.setTxPower(PUISSANCE_WIFI);
+  trace("portail: reseau %s, http://%s", ssid, WiFi.softAPIP().toString().c_str());
+#if TRACE
+  /* Le démarrage de la radio fait perdre des octets au port série : sans ce
+     vidage, la ligne ci-dessus arrive tronquée ou pas du tout, et on croit que
+     le portail ne s'est pas ouvert. */
+  Serial.flush();
+#endif
+#else
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(PORTAIL_SSID, PORTAIL_MDP_STATION);
+  WiFi.setTxPower(PUISSANCE_WIFI);
+  uint32_t limite = millis() + 12000UL;
+  while (WiFi.status() != WL_CONNECTED && (int32_t)(millis() - limite) < 0) delay(150);
+  if (WiFi.status() != WL_CONNECTED) {
+    trace("portail: %s injoignable", PORTAIL_SSID);
+    WiFi.mode(WIFI_OFF);
+    return;
+  }
+  /* « sonde-c456.local » évite d'avoir à connaître l'adresse distribuée par la
+     box, qui change à chaque bail DHCP. En minuscules : un nom mDNS est
+     insensible à la casse, mais les outils qui l'affichent, non. */
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  char hote[24];
+  snprintf(hote, sizeof(hote), "sonde-%02x%02x", mac[4], mac[5]);
+  if (MDNS.begin(hote)) MDNS.addService("http", "tcp", 80);
+  trace("portail: http://%s.local (%s)", hote, WiFi.localIP().toString().c_str());
+#endif
+
+  portail.on("/",           HTTP_GET,  servirAccueil);
+  portail.on("/etat",       HTTP_GET,  servirEtat);
+  portail.on("/releves",    HTTP_GET,  servirReleves);
+  portail.on("/acquitter",  HTTP_POST, servirAcquitter);
+  portail.on("/heure",      HTTP_POST, servirHeure);
+  portail.on("/etalonner",  HTTP_POST, servirEtalonner);
+  portail.on("/prolonger",  HTTP_POST, servirProlonger);
+  portail.onNotFound(servirInconnu);
+  portail.begin();
+
+  portailOuvert = true;
+  portailFini   = false;
+}
+
+static void tenirPortail(uint32_t dureeS) {
+  if (!portailOuvert) return;
+  portailFinMs = millis() + dureeS * 1000UL;
+
+#if TRACE && PORTAIL_MODE == PORTAIL_AP
+  /* Savoir où ça casse sans multimètre : un téléphone qui rejoint le réseau
+     sans jamais demander de page, ce n'est pas le même défaut qu'un téléphone
+     qui ne rejoint rien. */
+  uint8_t stationsVues = 0;
+#endif
+
+  while (!portailFini && (int32_t)(millis() - portailFinMs) < 0) {
+    portail.handleClient();
+#if TRACE && PORTAIL_MODE == PORTAIL_AP
+    uint8_t n = WiFi.softAPgetStationNum();
+    if (n != stationsVues) {
+      trace("portail: %u appareil(s) connecte(s) au reseau", (unsigned)n);
+      stationsVues = n;
+    }
+#endif
+    delay(2);
+  }
+
+  trace(portailFini ? "portail ferme (acquitte)" : "portail ferme (delai)");
+  portail.stop();
+  /* Le premier argument « true » coupe déjà la radio. Y ajouter un
+     WiFi.mode(WIFI_OFF) revenait à éteindre deux fois, et ESP-IDF le disait
+     dans la trace :
+
+       E (42849) wifi_init_default: netstack cb reg failed with 12308
+
+     12308, c'est 0x3014, ESP_ERR_WIFI_STOP_STATE — « on ne peut pas arrêter ce
+     qui est déjà arrêté ». Sans conséquence, mais une ligne d'erreur rouge
+     dans une trace fait douter d'un montage qui marche. */
+#if PORTAIL_MODE == PORTAIL_STATION
+  MDNS.end();
+  WiFi.disconnect(true, true);
+#else
+  WiFi.softAPdisconnect(true);
+#endif
+  portailOuvert = false;
+}
+
+#endif  /* PORTAIL_WIFI */
+
+/* ============ Veille ============ */
 
 static void dormir(uint32_t secondes) {
-    horloge += (millis() / 1000) + secondes;
-    esp_sleep_enable_timer_wakeup((uint64_t)secondes * 1000000ULL);
-    esp_sleep_enable_ext0_wakeup((gpio_num_t)BROCHE_BOUTON, 0);   // bouton
-    esp_deep_sleep_start();
+  if (secondes < 5) secondes = 5;
+
+  /* Réveil manuel : ILS ou bouton tirant la broche à la masse. Les deux
+     familles de puces n'offrent pas la même interface — l'ESP32-C3 réveille
+     sur n'importe laquelle de ses GPIO 0 à 5, l'ESP32 classique passe par
+     le comparateur ext0 d'une broche RTC. */
+#if REVEIL_MANUEL_ACTIF
+  #if defined(CONFIG_IDF_TARGET_ESP32C3)
+    gpio_set_direction((gpio_num_t)BROCHE_ILS, GPIO_MODE_INPUT);
+    gpio_pullup_en((gpio_num_t)BROCHE_ILS);
+    gpio_pulldown_dis((gpio_num_t)BROCHE_ILS);
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << BROCHE_ILS, ESP_GPIO_WAKEUP_GPIO_LOW);
+  #else
+    rtc_gpio_pullup_en((gpio_num_t)BROCHE_ILS);
+    rtc_gpio_pulldown_dis((gpio_num_t)BROCHE_ILS);
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)BROCHE_ILS, 0);   /* 0 = niveau bas */
+  #endif
+#endif
+
+  esp_sleep_enable_timer_wakeup((uint64_t)secondes * 1000000ULL);
+
+  rtcTics += secondes;
+  trace("veille %lu s (tics %lu)", (unsigned long)secondes, (unsigned long)rtcTics);
+
+#if TRACE
+  Serial.flush();
+#endif
+  esp_deep_sleep_start();   /* ne revient jamais : le réveil relance setup() */
 }
+
+/* ============ Programme ============ */
 
 void setup() {
-    pinMode(BROCHE_BOUTON, INPUT_PULLUP);
+#if TRACE
+  Serial.begin(115200);
+  delay(80);
+#endif
 
-    reglages.begin("sonde", true);
-    ssid           = reglages.getString("ssid", "");
-    motDePasse     = reglages.getString("mdp", "");
-    urlServeur     = reglages.getString("url", "");
-    periodeMinutes = reglages.getUShort("periode", PERIODE_DEFAUT_MIN);
-    decalage       = reglages.getShort("decalage", 0);
-    seuilMin       = reglages.getShort("smin", SEUIL_ABSENT);
-    seuilMax       = reglages.getShort("smax", SEUIL_ABSENT);
-    minutesAvantAlerte = reglages.getUShort("grace", 30);
-    reglages.end();
+  uint32_t debutMs = millis();
 
-    bool parBouton = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
+  /* Démarrage à froid : piles neuves ou remise à zéro complète. */
+  if (rtcMagie != MAGIE) {
+    rtcMagie      = MAGIE;
+    rtcTete       = 0;
+    rtcAttente    = 0;
+    rtcTics       = 0;
+    rtcProchain   = 0;
+    rtcUnixRef    = 0;
+    rtcIntervalle = INTERVALLE_MINUTES;
+    rtcOffset     = OFFSET_ETALONNAGE_CENTI;
+    rtcSeuilMin   = SEUIL_MIN_CENTI;
+    rtcSeuilMax   = SEUIL_MAX_CENTI;
+    rtcDrapeaux   = 0;
+    rtcDerniere   = TEMPERATURE_INVALIDE;
+    rtcHorsSeuil  = 0;
+    rtcCyclesMuets = 0;
+    rtcDerniereAlerte = 0;
+    rtcEchecsAlerte   = 0;
+    strncpy(rtcNom, EMPLACEMENT, sizeof(rtcNom) - 1);
+    rtcNom[sizeof(rtcNom) - 1] = '\0';
+    trace("demarrage a froid");
 
-    int16_t centiemes = dernierValide;
-    EtatMesure etat = mesurer(centiemes);
-    if (etat != MESURE_PANNE) {
-        // Le compteur d'écart : il monte tant qu'on est dehors, il retombe
-        // d'un coup dès qu'on rentre. Un aller-retour ne confirme rien.
-        if (horsPlage(centiemes)) cyclesHorsPlage++;
-        else                      cyclesHorsPlage = 0;
+    /* Les valeurs ci-dessus sont celles d'usine. Si la sonde a déjà été
+       étalonnée, la flash a le dernier mot : c'est ce qui fait qu'un
+       changement de piles ne lui fait pas oublier sa correction. */
+    reglagesCharger();
+  }
 
-        enregistrer(centiemes, etat);
-    } else {
-        // Une panne s'inscrit aussi : un trou inexpliqué dans un registre
-        // est plus difficile à défendre qu'une panne datée.
-        enregistrer(0, MESURE_PANNE);
-    }
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  bool manuel = (cause == ESP_SLEEP_WAKEUP_GPIO)    /* ESP32-C3 */
+             || (cause == ESP_SLEEP_WAKEUP_EXT0);   /* ESP32 classique */
+  if (manuel) rtcDrapeaux |= DRAPEAU_REVEIL_MANUEL;
+  else        rtcDrapeaux &= ~DRAPEAU_REVEIL_MANUEL;
 
-    if (parBouton) {
-        ouvrirAppairage();
-    } else {
-        if (horloge - dernierEnvoiWifi >= PERIODE_WIFI_MIN * 60UL) {
-            if (envoyerParWifi()) dernierEnvoiWifi = horloge;
-        }
-        diffuser(centiemes, etat, false);
-        delay(alerteConfirmee() ? FENETRE_ALERTE_MS : FENETRE_BLE_MS);
-    }
+  /* Mesure de la pile à chaque réveil : elle sert au drapeau, à l'annonce et
+     au suivi d'autonomie. */
+  rtcTension = lireTensionPile();
+  rtcPile    = pourcentagePile(rtcTension);
+  if (rtcPile < PILE_FAIBLE_PCT) rtcDrapeaux |= DRAPEAU_PILE_FAIBLE;
+  else                           rtcDrapeaux &= ~DRAPEAU_PILE_FAIBLE;
 
-    dormir(periodeCourante() * 60UL);
+  /* Un réveil manuel mesure aussi — c'est ce qui permet d'étalonner en direct —
+     mais ne range un relevé que si la cadence l'appelle. La régularité des
+     30 minutes est ainsi préservée quel que soit le nombre de synchronisations. */
+  int16_t centi = lireTemperature();
+  rtcDerniere = centi;
+
+  if (centi != TEMPERATURE_INVALIDE && (centi < rtcSeuilMin || centi > rtcSeuilMax))
+    rtcDrapeaux |= DRAPEAU_ALERTE_T;
+  else
+    rtcDrapeaux &= ~DRAPEAU_ALERTE_T;
+
+  bool cadence = (rtcTics >= rtcProchain);
+  if (cadence) {
+    rangerReleve(centi, rtcPile, rtcDrapeaux);
+    /* On repart de l'instant courant plutôt que d'accumuler : après un long
+       réveil manuel, la cadence ne se met pas à rattraper son retard. */
+    rtcProchain = rtcTics + (uint32_t)rtcIntervalle * 60UL;
+#if ALERTE_WIFI
+    examinerAlertes(centi);
+#endif
+  }
+
+  /* La température circule en centièmes de degré partout — entiers seulement,
+     jamais de virgule flottante. Mais une trace qui affiche « 2750 » se lit mal
+     à 18 h sur un établi : on écrit aussi les degrés. */
+#if TRACE
+  if (centi == TEMPERATURE_INVALIDE) {
+    trace("T=capteur muet, pile=%u%% (%u mV), attente=%u, manuel=%d",
+          rtcPile, rtcTension, rtcAttente, (int)manuel);
+  } else {
+    int entier = (centi < 0 ? -centi : centi) / 100;
+    int cents  = (centi < 0 ? -centi : centi) % 100;
+    trace("T=%s%d,%02d C (%d centi), pile=%u%% (%u mV), attente=%u, manuel=%d",
+          centi < 0 ? "-" : "+", entier, cents, centi,
+          rtcPile, rtcTension, rtcAttente, (int)manuel);
+  }
+#endif
+
+  /* Le portail Wi-Fi passe avant le Bluetooth, et coupe complètement sa radio
+     avant de rendre la main : les deux piles protocolaires ne cohabitent pas en
+     mémoire, et deux radios allumées ensemble, c'est le pic de courant doublé.
+
+     Il ne s'ouvre que sur l'aimant — ou à chaque réveil au banc d'essai, faute
+     d'ILS soudé. Jamais sur la simple cadence : ce serait 48 allumages Wi-Fi
+     par jour et quelques jours d'autonomie. */
+  bool portailAcquitte = false;
+#if PORTAIL_WIFI
+  if (manuel || PORTAIL_A_CHAQUE_REVEIL) {
+    demarrerPortail();
+    tenirPortail(PORTAIL_DUREE_S);
+    portailAcquitte = portailFini;
+  }
+#endif
+
+  /* Faut-il parler à ce réveil ? Mesurer ne coûte presque rien, émettre coûte
+     tout : on saute des fenêtres pour tenir plus longtemps. Mais jamais quand
+     quelqu'un passe l'aimant, ni quand la température sort des clous.
+
+     Sauf si le portail vient de faire le travail : dans ce cas les relevés sont
+     partis et acquittés, et ouvrir une fenêtre Bluetooth par-dessus ne servirait
+     qu'à consommer. */
+  bool annoncer = !portailAcquitte
+               && (manuel
+                || (rtcDrapeaux & DRAPEAU_ALERTE_T)
+                || (ANNONCE_UN_CYCLE_SUR <= 1));
+
+  if (!annoncer && !portailAcquitte) {
+    if (cadence && ++rtcCyclesMuets >= ANNONCE_UN_CYCLE_SUR) annoncer = true;
+  }
+  if (annoncer || portailAcquitte) rtcCyclesMuets = 0;
+
+  if (annoncer) {
+    uint32_t fenetre = manuel ? FENETRE_MANUELLE_S : FENETRE_ANNONCE_S;
+    demarrerAnnonce();
+    tenirFenetre(fenetre);
+  } else if (portailAcquitte) {
+    trace("pas d'annonce : le portail a deja tout transmis");
+  } else {
+    trace("pas d'annonce ce cycle (%u/%u)", rtcCyclesMuets, ANNONCE_UN_CYCLE_SUR);
+  }
+
+  /* Le temps passé éveillé compte dans l'horloge de la sonde. */
+  uint32_t eveilS = (millis() - debutMs + 999) / 1000;
+  rtcTics += eveilS;
+
+  uint32_t reste = (rtcProchain > rtcTics) ? (rtcProchain - rtcTics)
+                                           : 5;
+  dormir(reste);
 }
 
-void loop() { }   // jamais atteint : chaque cycle finit en sommeil profond
+void loop() {
+  /* Jamais atteint : setup() se termine toujours par une veille profonde,
+     dont le réveil relance le programme depuis le début. */
+}
