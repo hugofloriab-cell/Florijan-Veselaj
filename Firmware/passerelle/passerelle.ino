@@ -51,6 +51,19 @@
 
 #include "config.h"
 #include <esp_system.h>
+#include <ArduinoOTA.h>
+
+/*  Réglages OTA, avec des valeurs de repli pour ne pas casser un config.h
+ *  existant. Mettez votre propre mot de passe dans config.h :
+ *
+ *      #define MDP_OTA "ce-que-vous-voulez"
+ */
+#ifndef NOM_OTA
+  #define NOM_OTA NOM_PASSERELLE
+#endif
+#ifndef MDP_OTA
+  #define MDP_OTA "haccp-a-changer"
+#endif
 
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -604,6 +617,7 @@ static void diagnosticWifi() {
 }
 
 static uint8_t echecsWifi = 0;
+static bool     otaPret     = false;   /* défini ici : assurerWifi le remet à faux */
 
 /*  Le motif que donne la pile elle-même.
  *
@@ -692,6 +706,7 @@ static void assurerWifi() {
 
   /* 1 = réseau introuvable, 4 = refus d'association (souvent le mot de
      passe), 5 = lien perdu, 6 = déconnecté. */
+  otaPret = false;      /* il faudra ré-annoncer le service en se reconnectant */
   trace("Wi-Fi : échec (statut %d), nouvelle tentative au prochain tour",
         (int)WiFi.status());
 
@@ -830,6 +845,72 @@ static void assurerHeure() {
   trace("  (récepteur lancé ? adresse du Mac toujours la bonne ?)");
 }
 
+/* ============ Mise à jour par le réseau ============ */
+
+/*  Pourquoi l'OTA n'est pas un confort.
+ *
+ *  Une passerelle finit derrière un frigo, dans la cuisine d'un client, à
+ *  trente kilomètres. Sans mise à jour par le réseau, le moindre correctif
+ *  demande un déplacement et un câble. À dix restaurants c'est pénible, à
+ *  cinquante c'est impossible — et un produit qu'on ne peut pas corriger
+ *  n'est pas un produit.
+ *
+ *  Le mécanisme protège de lui-même : le nouveau programme est écrit dans
+ *  une SECONDE partition pendant que l'ancienne tourne. Ce n'est qu'une
+ *  fois la réception complète et vérifiée qu'un drapeau bascule. Un
+ *  transfert coupé ne laisse donc jamais une carte morte — contrairement
+ *  au câble.
+ *
+ *  Contrepartie : il faut deux emplacements de programme. Choisir dans
+ *  Arduino « Minimal SPIFFS (1.9MB APP with OTA) » et non « Huge APP »,
+ *  qui n'en a qu'un.
+ */
+
+static void preparerOTA() {
+  if (otaPret || WiFi.status() != WL_CONNECTED) return;
+
+  ArduinoOTA.setHostname(NOM_OTA);
+  ArduinoOTA.setPassword(MDP_OTA);   /* sans quoi n'importe qui sur le réseau
+                                        de la cuisine reprogrammerait la boîte */
+
+  ArduinoOTA.onStart([]() {
+    /* Le BLE n'a plus rien à faire pendant un transfert, et il prend
+       l'antenne. On le coupe pour laisser passer le programme. */
+    BLEDevice::getScan()->stop();
+    trace("OTA : réception du nouveau programme…");
+  });
+  ArduinoOTA.onProgress([](unsigned int recu, unsigned int total) {
+    static uint8_t dernier = 255;
+    uint8_t pourcent = (uint8_t)(recu * 100UL / total);
+    if (pourcent / 10 != dernier) { dernier = pourcent / 10; trace("  %u %%", pourcent); }
+  });
+  ArduinoOTA.onEnd([]()    { trace("OTA : reçu et vérifié, redémarrage"); });
+  ArduinoOTA.onError([](ota_error_t e) { trace("OTA : échec (%u)", (unsigned)e); });
+
+  ArduinoOTA.begin();
+  otaPret = true;
+  trace("OTA prêt : %s.local — %s",
+        NOM_OTA, WiFi.localIP().toString().c_str());
+}
+
+/*  La fenêtre d'écoute.
+ *
+ *  `handle()` doit être appelé souvent, et le reste du tour est bloquant :
+ *  un balayage BLE, un déversement, une requête HTTP. On réserve donc la
+ *  pause entre deux tours à l'OTA, et jamais moins de dix secondes —
+ *  l'outil de téléversement attend une invitation pendant une dizaine de
+ *  secondes avant d'abandonner. Une fenêtre plus courte ferait rater un
+ *  téléversement sur deux.
+ */
+static void fenetreOTA(uint32_t duree) {
+  if (duree < 10000UL) duree = 10000UL;
+  uint32_t fin = millis() + duree;
+  while (millis() < fin) {
+    ArduinoOTA.handle();
+    delay(10);
+  }
+}
+
 /* ============ Programme ============ */
 
 void setup() {
@@ -874,6 +955,7 @@ void setup() {
 void loop() {
   assurerWifi();
   assurerHeure();
+  preparerOTA();
 
   BLEScan* scan = BLEDevice::getScan();
   /* Balayage ACTIF, et c'est indispensable : les données constructeur
@@ -905,5 +987,8 @@ void loop() {
   }
 
   oublierSondes();
-  delay(PAUSE_ENTRE_TOURS_S * 1000UL);
+
+  /* La pause sert à deux choses : laisser respirer la radio, et écouter
+     une éventuelle mise à jour. */
+  fenetreOTA(PAUSE_ENTRE_TOURS_S * 1000UL);
 }
