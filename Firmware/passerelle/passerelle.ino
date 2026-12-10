@@ -618,6 +618,7 @@ static void diagnosticWifi() {
 
 static uint8_t echecsWifi = 0;
 static bool     otaPret     = false;   /* défini ici : assurerWifi le remet à faux */
+static volatile bool otaEnCours = false;  /* un transfert est commencé, on ne lâche pas */
 
 /*  Le motif que donne la pile elle-même.
  *
@@ -902,6 +903,7 @@ static void preparerOTA() {
     BLEDevice::getScan()->stop();
     BLEDevice::deinit(true);
     delay(100);
+    otaEnCours = true;
     trace("OTA : réception du nouveau programme…");
   });
   ArduinoOTA.onProgress([](unsigned int recu, unsigned int total) {
@@ -909,12 +911,16 @@ static void preparerOTA() {
     uint8_t pourcent = (uint8_t)(recu * 100UL / total);
     if (pourcent / 10 != dernier) { dernier = pourcent / 10; trace("  %u %%", pourcent); }
   });
-  ArduinoOTA.onEnd([]()    { trace("OTA : reçu et vérifié, redémarrage"); });
+  ArduinoOTA.onEnd([]() {
+    otaEnCours = false;
+    trace("OTA : reçu et vérifié, redémarrage");
+  });
   ArduinoOTA.onError([](ota_error_t e) {
     /*  Le Bluetooth est éteint depuis le début du transfert : la
      *  passerelle ne sait plus écouter les sondes. Inutile de la laisser
      *  tourner à moitié — on redémarre sur l'ancienne version, qui est
      *  intacte, et la collecte reprend en quelques secondes. */
+    otaEnCours = false;
     trace("OTA : échec (%u), redémarrage sur l'ancienne version", (unsigned)e);
     delay(300);
     ESP.restart();
@@ -938,9 +944,19 @@ static void preparerOTA() {
 static void fenetreOTA(uint32_t duree) {
   if (duree < 10000UL) duree = 10000UL;
   uint32_t fin = millis() + duree;
-  while (millis() < fin) {
+
+  /*  On ne referme pas la fenêtre sur un transfert commencé.
+   *
+   *  C'était le défaut : dix secondes d'écoute, puis retour au balayage —
+   *  y compris au milieu d'une mise à jour. Tant que le binaire tenait
+   *  dans ce délai, ça passait. Depuis qu'il fait 1,8 Mo, le transfert
+   *  était coupé en route, à 70 % puis à 33 %, selon la vitesse du moment.
+   *
+   *  Le temps imparti borne l'ATTENTE, pas le transfert.
+   */
+  while (millis() < fin || otaEnCours) {
     ArduinoOTA.handle();
-    delay(10);
+    delay(5);
   }
 }
 
