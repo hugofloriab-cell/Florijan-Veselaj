@@ -50,6 +50,7 @@
  */
 
 #include "config.h"
+#include <esp_system.h>
 
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -837,6 +838,27 @@ void setup() {
   delay(200);
 #endif
   trace("\npasserelle %s", NOM_PASSERELLE);
+
+  /*  Pourquoi la carte vient de démarrer.
+   *
+   *  Une passerelle au secteur n'est pas censée redémarrer. Quand elle le
+   *  fait au milieu d'une connexion Wi-Fi, la cause est presque toujours
+   *  la tension : l'émission demande une pointe de 300 mA que tous les
+   *  ports USB ne fournissent pas, et la puce se protège. C'est
+   *  indiscernable d'un problème de réseau si on ne le demande pas.
+   */
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  trace("démarrage : mise sous tension"); break;
+    case ESP_RST_SW:       trace("démarrage : après téléversement"); break;
+    case ESP_RST_BROWNOUT: trace("démarrage : CHUTE DE TENSION — "
+                                 "câble ou alimentation insuffisants"); break;
+    case ESP_RST_PANIC:    trace("démarrage : plantage du programme"); break;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      trace("démarrage : chien de garde"); break;
+    default:               trace("démarrage : autre (%d)",
+                                 (int)esp_reset_reason()); break;
+  }
 
   WiFi.onEvent(surEvenementWifi);
   assurerWifi();
