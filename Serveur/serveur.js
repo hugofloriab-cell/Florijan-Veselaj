@@ -39,7 +39,15 @@
 
 import http from "node:http";
 import { randomUUID } from "node:crypto";
-import Database from "better-sqlite3";
+/*  SQLite est maintenant dans Node.
+ *
+ *  `better-sqlite3` demandait une compilation native : node-gyp, un
+ *  compilateur C++, et une bibliothèque qui casse à chaque nouvelle
+ *  version de Node — ce qui vient d'arriver. `node:sqlite` est intégré
+ *  depuis Node 22 : rien à installer, rien à compiler, et plus rien à
+ *  casser le jour d'une mise à jour sur le serveur du client.
+ */
+import { DatabaseSync } from "node:sqlite";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const FICHIER = process.env.BASE ?? "./haccp.sqlite";
@@ -69,14 +77,14 @@ if (JETONS.size === 0) {
 //  La base
 // ═══════════════════════════════════════════════════════════════════════
 
-const base = new Database(FICHIER);
+const base = new DatabaseSync(FICHIER);
 
 /*  WAL : un lecteur ne bloque plus un écrivain. Sans ça, l'application qui
  *  consulte pendant qu'une passerelle pousse se prend un « database is
  *  locked », et c'est exactement au coup de feu que les deux se croisent.
  */
-base.pragma("journal_mode = WAL");
-base.pragma("synchronous = NORMAL");
+base.exec("PRAGMA journal_mode = WAL");
+base.exec("PRAGMA synchronous = NORMAL");
 
 base.exec(`
   CREATE TABLE IF NOT EXISTS releve (
@@ -140,7 +148,24 @@ const majSonde = base.prepare(`
  *  échouait, elle acquitterait quand même, et les relevés perdus le
  *  seraient définitivement — la sonde les aurait effacés.
  */
-const enregistrerLot = base.transaction((site, passerelle, lots) => {
+/*  node:sqlite n'offre pas de `db.transaction()` : on l'écrit à la main.
+ *  Le `ROLLBACK` en cas d'erreur est l'essentiel — sans lui, un lot à
+ *  moitié écrit serait quand même acquitté par la passerelle. */
+function dansUneTransaction(travail) {
+  return (...arguments_) => {
+    base.exec("BEGIN IMMEDIATE");
+    try {
+      const resultat = travail(...arguments_);
+      base.exec("COMMIT");
+      return resultat;
+    } catch (erreur) {
+      base.exec("ROLLBACK");
+      throw erreur;
+    }
+  };
+}
+
+const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
   const recu = new Date().toISOString();
   let ecrits = 0;
 
@@ -179,7 +204,7 @@ const enregistrerLot = base.transaction((site, passerelle, lots) => {
         recu_a: recu,
         passerelle,
       });
-      ecrits += resultat.changes;
+      ecrits += Number(resultat.changes);
     }
 
     if (retenu) {
@@ -344,7 +369,7 @@ serveur.listen(PORT, () => {
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
     serveur.close(() => {
-      base.pragma("wal_checkpoint(TRUNCATE)");
+      base.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       base.close();
       process.exit(0);
     });
