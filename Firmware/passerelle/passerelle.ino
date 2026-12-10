@@ -657,6 +657,21 @@ static void annoncerWifi() {
 static void assurerWifi() {
   if (WiFi.status() == WL_CONNECTED) return;
 
+  /*  D'abord, ne rien faire.
+   *
+   *  Une borne éjecte régulièrement une station qu'elle juge inactive
+   *  (motif 4). La pile ESP32 se reconnecte alors d'elle-même en quelques
+   *  secondes. Démonter la liaison à cet instant pour en relancer une
+   *  autre, c'est produire un motif 8 — « la station s'en va » — et se
+   *  déconnecter soi-même d'un réseau qui marchait. Puis un motif 7, la
+   *  borne recevant des trames d'une station qu'elle ne reconnaît plus.
+   *
+   *  Le remède est de la patience : huit secondes avant d'intervenir.
+   */
+  uint32_t patience = millis() + 8000;
+  while (WiFi.status() != WL_CONNECTED && millis() < patience) delay(250);
+  if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
+
   /*  Statut 0 : une association est DÉJÀ en cours.
    *
    *  C'est le piège. La couper pour en relancer une autre, c'est
@@ -697,6 +712,7 @@ static void assurerWifi() {
   trace("Wi-Fi : connexion à %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);                 /* une passerelle au secteur ne dort pas */
+  WiFi.setAutoReconnect(true);          /* qu'elle se rattrape sans nous */
   WiFi.begin(WIFI_SSID, WIFI_MDP);
 
   uint32_t limite = millis() + 20000;
