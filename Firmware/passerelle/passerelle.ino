@@ -604,6 +604,35 @@ static void diagnosticWifi() {
 
 static uint8_t echecsWifi = 0;
 
+/*  Le motif que donne la pile elle-même.
+ *
+ *  « statut 6 » ne dit rien : c'est « déconnecté », quelle qu'en soit la
+ *  cause. La couche ESP-IDF, elle, connaît la vraie raison et la publie
+ *  dans un événement. Elle distingue le mot de passe faux de la borne
+ *  introuvable — deux pannes qui ne se soignent pas pareil et qu'on a
+ *  passé une matinée à confondre.
+ */
+static const char* motifWifi(uint8_t r) {
+  switch (r) {
+    case 2:   return "authentification expirée";
+    case 4:   return "inactivité";
+    case 15:  return "MOT DE PASSE REFUSÉ (échec de la poignée de main)";
+    case 201: return "BORNE INTROUVABLE (nom exact ? bande 2,4 GHz ?)";
+    case 202: return "MOT DE PASSE REFUSÉ";
+    case 203: return "association refusée par la borne";
+    case 204: return "poignée de main sans réponse";
+    case 205: return "connexion abandonnée par la borne";
+    default:  return "autre";
+  }
+}
+
+static void surEvenementWifi(WiFiEvent_t ev, WiFiEventInfo_t info) {
+  if (ev == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    trace("Wi-Fi : refusé — %s (motif %u)", motifWifi(r), (unsigned)r);
+  }
+}
+
 static void annoncerWifi() {
   echecsWifi = 0;
   trace("Wi-Fi : %s  (canal %d, %d dBm)",
@@ -638,11 +667,17 @@ static void assurerWifi() {
    *  secondes pour rien, indéfiniment. Il faut couper avant de relancer.
    */
   WiFi.persistent(false);               /* ne pas user la flash à chaque essai */
-  /*  Couper la liaison, pas la radio. `disconnect(true, …)` éteint le
-   *  module ; le rallumer pendant que le BLE travaille coûte plusieurs
-   *  secondes et fait échouer la reconnexion sur une antenne partagée. */
+
+  /*  Couper vraiment, et attendre que ce soit fait.
+   *
+   *  `disconnect()` rend la main avant que la pile ait fini : relancer
+   *  `begin()` dans la foulée donne « sta is connecting, cannot set
+   *  config », et la tentative n'a pas lieu. On attend que le statut
+   *  quitte l'état « en cours » avant de repartir. */
   WiFi.disconnect(false, false);
-  delay(200);
+  uint32_t finCoupure = millis() + 2000;
+  while (WiFi.status() == WL_IDLE_STATUS && millis() < finCoupure) delay(100);
+  delay(300);
 
   trace("Wi-Fi : connexion à %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -803,6 +838,7 @@ void setup() {
 #endif
   trace("\npasserelle %s", NOM_PASSERELLE);
 
+  WiFi.onEvent(surEvenementWifi);
   assurerWifi();
 
   BLEDevice::init("");
