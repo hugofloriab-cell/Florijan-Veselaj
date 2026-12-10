@@ -874,9 +874,18 @@ static void preparerOTA() {
                                         de la cuisine reprogrammerait la boîte */
 
   ArduinoOTA.onStart([]() {
-    /* Le BLE n'a plus rien à faire pendant un transfert, et il prend
-       l'antenne. On le coupe pour laisser passer le programme. */
+    /*  Rendre l'antenne, entièrement.
+     *
+     *  Arrêter le balayage ne suffit pas : le contrôleur BLE reste allumé
+     *  et continue de réserver des créneaux radio. Sur 1,8 Mo à
+     *  transférer, ça finit par couper le flux — l'erreur 3, réception
+     *  interrompue. On éteint donc le Bluetooth pour de bon : la carte
+     *  redémarre de toute façon à la fin du transfert, et en cas d'échec
+     *  on la redémarre nous-mêmes. */
+    if (clientBLE && clientBLE->isConnected()) clientBLE->disconnect();
     BLEDevice::getScan()->stop();
+    BLEDevice::deinit(true);
+    delay(100);
     trace("OTA : réception du nouveau programme…");
   });
   ArduinoOTA.onProgress([](unsigned int recu, unsigned int total) {
@@ -885,7 +894,15 @@ static void preparerOTA() {
     if (pourcent / 10 != dernier) { dernier = pourcent / 10; trace("  %u %%", pourcent); }
   });
   ArduinoOTA.onEnd([]()    { trace("OTA : reçu et vérifié, redémarrage"); });
-  ArduinoOTA.onError([](ota_error_t e) { trace("OTA : échec (%u)", (unsigned)e); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    /*  Le Bluetooth est éteint depuis le début du transfert : la
+     *  passerelle ne sait plus écouter les sondes. Inutile de la laisser
+     *  tourner à moitié — on redémarre sur l'ancienne version, qui est
+     *  intacte, et la collecte reprend en quelques secondes. */
+    trace("OTA : échec (%u), redémarrage sur l'ancienne version", (unsigned)e);
+    delay(300);
+    ESP.restart();
+  });
 
   ArduinoOTA.begin();
   otaPret = true;
