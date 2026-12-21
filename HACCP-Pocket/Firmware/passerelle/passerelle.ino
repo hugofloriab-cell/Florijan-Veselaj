@@ -59,6 +59,18 @@
 #ifndef DERIVE_TOLEREE_S
   #define DERIVE_TOLEREE_S 60
 #endif
+
+/*  Vérifier un certificat sur une adresse en http:// n'a aucun sens, et
+ *  l'erreur est silencieuse : le réglage dit « chiffré », le trafic part
+ *  en clair. Autant la faire échouer à la compilation.
+ *
+ *  Le test porte sur le cinquième caractère : 's' dans "https:", ':' dans
+ *  "http:". Un littéral de chaîne est une constante, static_assert sait
+ *  donc le lire. */
+#if VERIFIER_CERTIFICAT
+  static_assert(SERVEUR_URL[4] == 's',
+                "VERIFIER_CERTIFICAT exige une adresse https:// dans SERVEUR_URL");
+#endif
 #include <esp_system.h>
 #include <ArduinoOTA.h>
 
@@ -469,6 +481,9 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   clientTls.setCACert(CERTIFICAT_RACINE);
   ouvert = http.begin(clientTls, SERVEUR_URL);
 #else
+  /*  setInsecure() accepte n'importe quel certificat, y compris celui d'un
+   *  intrus qui se ferait passer pour le serveur. Acceptable sur l'établi,
+   *  jamais chez un client. Le démarrage le dit à voix haute. */
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
   ouvert = (String(SERVEUR_URL).startsWith("https"))
@@ -950,6 +965,9 @@ static time_t heureDuServeur() {
   clientTls.setCACert(CERTIFICAT_RACINE);
   ouvert = http.begin(clientTls, SERVEUR_URL);
 #else
+  /*  setInsecure() accepte n'importe quel certificat, y compris celui d'un
+   *  intrus qui se ferait passer pour le serveur. Acceptable sur l'établi,
+   *  jamais chez un client. Le démarrage le dit à voix haute. */
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
   ouvert = (String(SERVEUR_URL).startsWith("https"))
@@ -1130,6 +1148,17 @@ void setup() {
     default:               trace("démarrage : autre (%d)",
                                  (int)esp_reset_reason()); break;
   }
+
+#if !VERIFIER_CERTIFICAT
+  /*  Dit une fois par démarrage, et pas à chaque envoi : assez pour qu'on
+   *  ne l'oublie pas, assez peu pour qu'on le lise encore. */
+  trace("");
+  trace("  ATTENTION : certificat du serveur NON vérifié.");
+  trace("  Les relevés et le jeton d'accès partent sans garantie");
+  trace("  sur l'identité du serveur. Établi seulement.");
+  trace("  Chez un client : VERIFIER_CERTIFICAT 1 dans config.h.");
+  trace("");
+#endif
 
   WiFi.onEvent(surEvenementWifi);
   assurerWifi();

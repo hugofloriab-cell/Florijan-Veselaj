@@ -60,7 +60,13 @@
    Ce que ça change vraiment : sans vérification, quelqu'un sur le réseau
    peut se faire passer pour le serveur et récupérer le jeton du site —
    donc écrire ensuite de faux relevés dans un registre réglementaire.
-   Mettez 1 dès que vous quittez l'établi. */
+   Mettez 1 dès que vous quittez l'établi.
+
+   À 1, SERVEUR_URL doit être en https:// — le croquis refuse de compiler
+   sinon, parce que « vérifier le certificat » d'une adresse en clair est
+   une contradiction qui ne se voit pas à l'exécution.
+
+   Et tant que c'est à 0, la passerelle l'annonce à chaque démarrage. */
 #define VERIFIER_CERTIFICAT 0
 
 /* ISRG Root X1 — la racine de Let's Encrypt, valable jusqu'en 2035. */
