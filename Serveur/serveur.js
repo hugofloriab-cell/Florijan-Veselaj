@@ -38,6 +38,8 @@
  */
 
 import http from "node:http";
+import https from "node:https";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 /*  SQLite est maintenant dans Node.
  *
@@ -51,6 +53,15 @@ import { DatabaseSync } from "node:sqlite";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const FICHIER = process.env.BASE ?? "./haccp.sqlite";
+
+/*  Le certificat, s'il y en a un.
+ *
+ *  CERT et CLE pointent sur les deux fichiers que donne n'importe quelle
+ *  autorité — Let's Encrypt les nomme fullchain.pem et privkey.pem. Les
+ *  fournir suffit : le serveur bascule en HTTPS tout seul.
+ */
+const CERT = process.env.CERT ?? null;
+const CLE  = process.env.CLE  ?? null;
 
 /*  Les jetons, un par site, au format « site:jeton ».
  *
@@ -67,6 +78,27 @@ const JETONS = new Map(
       return [jeton, site];
     })
 );
+
+/*  En clair, seulement si on le dit tout haut.
+ *
+ *  Même discipline que pour les jetons, et pour la même raison : ce qui
+ *  part sans chiffrement, ce sont les relevés d'un registre sanitaire ET
+ *  le jeton qui y donne accès, lisibles par qui partage le réseau. Sur
+ *  l'établi c'est sans conséquence ; chez un client c'en est une.
+ *
+ *  Rendre l'aveu obligatoire plutôt que facultatif : un oubli ne doit pas
+ *  pouvoir se déployer en silence.
+ */
+if (!CERT && process.env.HTTP_EN_CLAIR !== "je-sais") {
+  console.error("Ce serveur refuse de démarrer sans chiffrement.");
+  console.error("");
+  console.error("  En production :  CERT=fullchain.pem CLE=privkey.pem node serveur.js");
+  console.error("  Sur l'établi  :  HTTP_EN_CLAIR=je-sais node serveur.js");
+  console.error("");
+  console.error("Sans certificat, les relevés ET le jeton d'accès circulent");
+  console.error("en clair pour qui partage le réseau.");
+  process.exit(1);
+}
 
 if (JETONS.size === 0) {
   console.error("Aucun jeton. Exemple : JETONS=comptoir-du-midi:un-secret-long");
@@ -165,13 +197,32 @@ function dansUneTransaction(travail) {
   };
 }
 
+/*  Rend { ecrits, refuses }, et pas seulement `ecrits`.
+ *
+ *  La nuance est tout l'objet du correctif : `ecrits` à zéro est un
+ *  SUCCÈS NORMAL quand la passerelle renvoie un lot déjà reçu — sa
+ *  réponse précédente s'était perdue, l'index unique rejette les
+ *  doublons, rien n'est écrit, et il faut quand même acquitter.
+ *
+ *  Un relevé REFUSÉ, lui, n'entrera jamais, quel que soit le nombre de
+ *  tentatives. Si la passerelle acquitte malgré lui, la sonde le libère
+ *  et il est perdu pour de bon. C'est pour lui seul qu'on compte à part.
+ */
 const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
   const recu = new Date().toISOString();
   let ecrits = 0;
+  let refuses = 0;
 
   for (const lot of lots) {
     const sonde = String(lot.sonde ?? "").slice(0, 32);
-    if (!sonde) continue;
+    if (!sonde) {
+      // Sans identifiant, on ne sait pas à qui ces relevés appartiennent :
+      // on les refuse tous, et on le dit, pour que la sonde les garde.
+      const perdus = Math.max(1, (lot.releves ?? []).length);
+      refuses += perdus;
+      console.warn(`refus : ${perdus} relevé(s) sans identifiant de sonde`);
+      continue;
+    }
 
     // Le dernier relevé RETENU, pas le dernier reçu.
     //
@@ -185,7 +236,14 @@ const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
 
     for (const r of lot.releves ?? []) {
       const mesure = normaliserDate(r.mesure_a);
-      if (!mesure) continue;
+      if (!mesure) {
+        refuses += 1;
+        console.warn(
+          `refus : ${sonde}, date inutilisable ${JSON.stringify(r.mesure_a)}` +
+          ` — horloge de la passerelle ou de la sonde à remettre à l'heure`,
+        );
+        continue;
+      }
 
       if (!dateRetenue || mesure > dateRetenue) {
         retenu = r;
@@ -221,7 +279,7 @@ const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
     }
   }
 
-  return ecrits;
+  return { ecrits, refuses };
 });
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -294,7 +352,7 @@ function siteDe(requete) {
 //  Les routes
 // ═══════════════════════════════════════════════════════════════════════
 
-const serveur = http.createServer(async (requete, reponse) => {
+const traiter = async (requete, reponse) => {
   const url = new URL(requete.url, "http://local");
 
   if (url.pathname === "/v1/sante") {
@@ -318,10 +376,13 @@ const serveur = http.createServer(async (requete, reponse) => {
     if (lots.length === 0) return repondre(reponse, 400, { erreur: "aucune sonde" });
 
     try {
-      const ecrits = enregistrerLot(site, passerelle, lots);
-      // Le 200 n'est rendu qu'ici : la transaction est validée, la
-      // passerelle peut acquitter ses sondes sans rien risquer.
-      return repondre(reponse, 200, { ecrits });
+      const { ecrits, refuses } = enregistrerLot(site, passerelle, lots);
+      // Le 200 n'est rendu qu'ici : la transaction est validée.
+      //
+      // Mais un 200 ne vaut plus permission d'acquitter tout le lot : la
+      // passerelle doit lire `refuses`. Tant qu'il n'est pas à zéro, un
+      // relevé de ce lot n'est entré nulle part et la sonde doit le garder.
+      return repondre(reponse, 200, { ecrits, refuses });
     } catch (erreur) {
       console.error("écriture refusée :", erreur.message);
       return repondre(reponse, 500, { erreur: "écriture refusée" });
@@ -356,9 +417,20 @@ const serveur = http.createServer(async (requete, reponse) => {
   }
 
   repondre(reponse, 404, { erreur: "route inconnue" });
-});
+};
+
+/*  HTTPS dès qu'un certificat est là, HTTP sinon — et il a fallu l'avouer
+ *  plus haut pour en arriver ici. */
+const serveur = CERT
+  ? https.createServer(
+      { cert: readFileSync(CERT), key: readFileSync(CLE ?? CERT) },
+      traiter,
+    )
+  : http.createServer(traiter);
 
 serveur.listen(PORT, () => {
+  console.log(CERT ? `chiffré (certificat ${CERT})`
+                   : "EN CLAIR — établi seulement, jamais chez un client");
   console.log(`relais HACCP Pocket — port ${PORT}, base ${FICHIER}`);
   console.log(`${JETONS.size} site(s) : ${[...JETONS.values()].join(", ")}`);
 });

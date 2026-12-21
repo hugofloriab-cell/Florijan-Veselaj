@@ -50,6 +50,27 @@
  */
 
 #include "config.h"
+
+/*  Dérive d'horloge tolérée avant remise à l'heure, en secondes.
+ *
+ *  Défini ici avec une valeur par défaut : un config.h antérieur à ce
+ *  correctif compile sans modification. Pour changer la valeur, la
+ *  définir dans config.h — celle-ci ne s'appliquera plus. */
+#ifndef DERIVE_TOLEREE_S
+  #define DERIVE_TOLEREE_S 60
+#endif
+
+/*  Vérifier un certificat sur une adresse en http:// n'a aucun sens, et
+ *  l'erreur est silencieuse : le réglage dit « chiffré », le trafic part
+ *  en clair. Autant la faire échouer à la compilation.
+ *
+ *  Le test porte sur le cinquième caractère : 's' dans "https:", ':' dans
+ *  "http:". Un littéral de chaîne est une constante, static_assert sait
+ *  donc le lire. */
+#if VERIFIER_CERTIFICAT
+  static_assert(SERVEUR_URL[4] == 's',
+                "VERIFIER_CERTIFICAT exige une adresse https:// dans SERVEUR_URL");
+#endif
 #include <esp_system.h>
 #include <ArduinoOTA.h>
 
@@ -340,8 +361,71 @@ static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
 /* Rend le code HTTP, ou 0 si la requête n'a pas abouti.
    Zéro n'est pas un échec du serveur : c'est un échec du réseau, et dans
    les deux cas on n'acquitte pas. */
+/*  Lit un entier dans la réponse du serveur, sans bibliothèque JSON.
+ *
+ *  La réponse tient en trente octets — {"ecrits":12,"refuses":0} — et
+ *  embarquer un analyseur complet pour ça coûterait plus de flash que
+ *  tout le reste du fichier. On cherche la clé, on saute le deux-points,
+ *  on lit les chiffres.
+ *
+ *  Rend `defaut` si la clé est absente : c'est le cas d'un serveur plus
+ *  ancien que ce correctif, et l'appelant doit pouvoir le distinguer
+ *  d'un zéro franc.
+ */
+/*  La réponse est-elle ARRIVÉE EN ENTIER ?
+ *
+ *  `http.getString()` rend ce qui est arrivé, pas ce que le serveur a
+ *  voulu dire. Une connexion coupée en route, un mandataire qui tronque,
+ *  un serveur tué au milieu de sa phrase : on reçoit un morceau, et un
+ *  morceau se lit aussi bien qu'un tout.
+ *
+ *  On exige donc un objet JSON complet : il commence par `{`, il finit
+ *  par `}`, et les deux clés attendues y sont. Faute de quoi on ne sait
+ *  pas ce que le serveur a décidé — et ne pas savoir, c'est ne pas
+ *  acquitter.
+ *
+ *  Ce n'est pas une validation JSON complète, et ça n'a pas à l'être :
+ *  le seul émetteur est notre propre serveur. Ce qu'on cherche à voir,
+ *  c'est une phrase coupée, pas une phrase malveillante.
+ */
+static bool reponseEntiere(const String& corps) {
+  int debut = 0;
+  int fin = (int)corps.length() - 1;
+  while (debut <= fin && isspace((unsigned char)corps[debut])) debut++;
+  while (fin >= debut && isspace((unsigned char)corps[fin]))   fin--;
+  if (fin <= debut) return false;
+  if (corps[debut] != '{' || corps[fin] != '}') return false;
+  return corps.indexOf("\"refuses\"") >= 0 && corps.indexOf("\"ecrits\"") >= 0;
+}
+
+static long lireEntierJson(const String& corps, const char* cle, long defaut) {
+  String motif = String("\"") + cle + "\"";
+  int i = corps.indexOf(motif);
+  if (i < 0) return defaut;
+
+  i += motif.length();
+  while (i < (int)corps.length() && (corps[i] == ' ' || corps[i] == ':')) i++;
+
+  bool negatif = (i < (int)corps.length() && corps[i] == '-');
+  if (negatif) i++;
+
+  if (i >= (int)corps.length() || !isdigit(corps[i])) return defaut;
+
+  long valeur = 0;
+  while (i < (int)corps.length() && isdigit(corps[i])) {
+    valeur = valeur * 10 + (corps[i] - '0');
+    i++;
+  }
+  return negatif ? -valeur : valeur;
+}
+
+/*  `refuses` ressort par le paramètre : le nombre de relevés que le
+ *  serveur a refusé d'écrire, et qu'il refusera toujours. -1 veut dire
+ *  « le serveur ne l'a pas dit ». */
 static int pousser(const char* nomSonde, uint32_t ticsCourants,
-                   uint32_t reference, uint16_t combien, time_t maintenant) {
+                   uint32_t reference, uint16_t combien, time_t maintenant,
+                   long* refuses) {
+  if (refuses) *refuses = -1;
   String corps;
   corps.reserve(128 + combien * 110);
   corps  = "{\"passerelle\":\"" NOM_PASSERELLE "\",\"sondes\":[{\"sonde\":\"";
@@ -423,6 +507,9 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   clientTls.setCACert(CERTIFICAT_RACINE);
   ouvert = http.begin(clientTls, SERVEUR_URL);
 #else
+  /*  setInsecure() accepte n'importe quel certificat, y compris celui d'un
+   *  intrus qui se ferait passer pour le serveur. Acceptable sur l'établi,
+   *  jamais chez un client. Le démarrage le dit à voix haute. */
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
   ouvert = (String(SERVEUR_URL).startsWith("https"))
@@ -438,7 +525,24 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   http.addHeader("Authorization", "Bearer " SERVEUR_JETON);
 
   int code = http.POST(corps);
-  if (code <= 0) trace("  envoi échoué : %s", http.errorToString(code).c_str());
+  if (code <= 0) {
+    trace("  envoi échoué : %s", http.errorToString(code).c_str());
+  } else if (refuses) {
+    /*  Le corps se lit AVANT http.end() : après, la connexion est rendue
+     *  et la réponse perdue. */
+    String reponse = http.getString();
+
+    /*  On ne lit les nombres que si la phrase est entière. Sinon
+     *  `refuses` reste à -1, et la porte d'acquittement refusera. */
+    if (!reponseEntiere(reponse)) {
+      trace("  réponse incomplète (%u octets) : rien ne sera acquitté",
+            (unsigned)reponse.length());
+    } else {
+      *refuses = lireEntierJson(reponse, "refuses", -1);
+      long ecrits = lireEntierJson(reponse, "ecrits", -1);
+      trace("  serveur : %ld écrits, %ld refusés", ecrits, *refuses);
+    }
+  }
   http.end();
   return code;
 }
@@ -506,6 +610,21 @@ static void traiter(const SondeVue& vue) {
    *  transfert. Les deux doivent être relevés au même instant. */
   time_t maintenant = time(nullptr);
 
+  /*  L'heure du tic zéro telle que la passerelle la mesure, maintenant.
+   *
+   *  C'est aussi la mesure de la dérive : la sonde publie SA référence,
+   *  on calcule la nôtre, et l'écart entre les deux est tout le temps
+   *  qu'elle a perdu ou gagné depuis son réglage. Gratuit, à chaque
+   *  visite, sans rien demander à personne. */
+  uint32_t origineMesuree = (uint32_t)maintenant - ticsCourants;
+  long derive = 0;
+  if (reference != 0 && maintenant >= 1700000000) {
+    derive = (long)origineMesuree - (long)reference;
+    if (derive > 30 || derive < -30) {
+      trace("  dérive de l'horloge : %+ld s", derive);
+    }
+  }
+
   /*  Régler l'horloge de la sonde si elle ne l'a pas.
    *
    *  Tant qu'elle l'ignore, elle ne sait que compter depuis son réveil, et
@@ -536,6 +655,48 @@ static void traiter(const SondeVue& vue) {
     reference = origine;
   }
 
+  /*  La remettre à l'heure quand elle a dérivé — et pas n'importe quand.
+   *
+   *  Une sonde ne mesure pas le temps, elle le compte : elle additionne
+   *  les secondes qu'elle a DEMANDÉES à son minuteur de veille, pas
+   *  celles qui se sont écoulées. Or ce minuteur est cadencé par
+   *  l'oscillateur RC interne de l'ESP32, dont la fréquence bouge de
+   *  plusieurs pour cent avec la température. Une sonde posée à -18 °C
+   *  et une passerelle à 20 °C ne vieillissent pas à la même vitesse.
+   *  À cela s'ajoute l'arrondi du temps d'éveil, toujours au supérieur.
+   *
+   *  Rien ne corrigeait cela : l'horloge n'était réglée qu'une fois, au
+   *  premier contact, et chaque date valait « référence + tics » pour
+   *  toujours. Sur une semaine la dérive se compte en minutes, sur un an
+   *  en heures — et un registre dont les heures sont fausses ne vaut rien
+   *  devant un inspecteur.
+   *
+   *  Mais SEULEMENT le tampon vide. Changer la référence redate tous les
+   *  relevés encore en attente, puisque leur date se calcule à partir
+   *  d'elle. Un relevé déjà envoyé sous l'ancienne référence et renvoyé
+   *  sous la nouvelle arriverait avec deux dates différentes : l'index
+   *  unique du serveur n'y verrait pas un doublon, et le registre aurait
+   *  deux lignes pour une seule mesure.
+   */
+  else if (reference != 0 && maintenant >= 1700000000 &&
+           (derive > DERIVE_TOLEREE_S || derive < -DERIVE_TOLEREE_S)) {
+    if (attente == 0) {
+      uint8_t regler[5] = { 0x01,
+                            (uint8_t)( origineMesuree        & 0xFF),
+                            (uint8_t)((origineMesuree >>  8) & 0xFF),
+                            (uint8_t)((origineMesuree >> 16) & 0xFF),
+                            (uint8_t)((origineMesuree >> 24) & 0xFF) };
+      cCommande->writeValue(regler, sizeof(regler), true);
+      trace("  horloge remise à l'heure (%+ld s rattrapés)", derive);
+      delay(150);
+      reference = origineMesuree;
+    } else {
+      trace("  dérive à corriger, mais %u relevés en attente : on attend",
+            (unsigned)attente);
+      trace("  (redater maintenant créerait des doublons au registre)");
+    }
+  }
+
   if (attente == 0) {
     trace("  rien à prendre");
     clientBLE->disconnect(); return;
@@ -560,12 +721,56 @@ static void traiter(const SondeVue& vue) {
   }
 
   uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
-  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant);
+  long refuses = -1;
+  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant, &refuses);
   trace("  %u relevés envoyés, code %d", (unsigned)aEnvoyer, code);
 
-  /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
-     serveur efface dans la sonde des relevés que personne n'a reçus. */
-  if (code >= 200 && code < 300 && clientBLE->isConnected()) {
+  /*  ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
+   *  serveur efface dans la sonde des relevés que personne n'a reçus.
+   *
+   *  Le code HTTP ne suffit pas. Le serveur peut rendre 200 en ayant
+   *  refusé un relevé du lot — une date inutilisable, par exemple. Celui-là
+   *  n'entrera jamais, et l'acquitter le fait disparaître de la sonde :
+   *  perdu sans trace. On regarde donc `refuses`.
+   *
+   *  Et surtout PAS `ecrits` : zéro écrit est un succès parfaitement
+   *  normal quand on renvoie un lot déjà reçu dont la réponse s'était
+   *  perdue. S'en servir comme critère d'échec ferait boucler la reprise
+   *  à l'infini, sans jamais rien acquitter.
+   *
+   *  La règle tient en une phrase : SEUL UN ZÉRO CONFIRMÉ ACQUITTE.
+   *  Un refus acquitte non. Une réponse qui ne dit rien acquitte non
+   *  plus — `refuses` vaut alors -1, et une absence d'information n'est
+   *  pas une bonne nouvelle. C'est la leçon de B02 : le serveur répondait
+   *  déjà 200 en ayant tout jeté. Acquitter faute de savoir, c'est
+   *  reconstruire ce défaut un étage plus haut.
+   */
+  bool serveurContent = (code >= 200 && code < 300);
+
+  if (serveurContent && refuses > 0) {
+    trace("  NON ACQUITTÉ : %ld relevé(s) refusés par le serveur", refuses);
+    trace("  la sonde les garde ; on réessaiera au prochain tour");
+    trace("  (le journal du serveur dit lequel et pourquoi)");
+    clientBLE->disconnect();
+    return;
+  }
+
+  if (serveurContent && refuses < 0) {
+    /*  Le serveur a répondu 2xx mais sans dire ce qu'il a refusé : clé
+     *  absente, corps tronqué, ou serveur antérieur à ce correctif.
+     *  On ne peut pas distinguer « rien refusé » de « tout refusé ».
+     *  La sonde garde donc tout. Rien n'est perdu : le lot repartira au
+     *  prochain tour, et le serveur rejette les doublons de lui-même.
+     *
+     *  Si cette ligne revient à chaque tour, le serveur en face est trop
+     *  ancien : il doit répondre {"ecrits":N,"refuses":M}. */
+    trace("  NON ACQUITTÉ : le serveur ne dit pas combien il a refusé");
+    trace("  (réponse sans \"refuses\" — serveur à mettre à jour)");
+    clientBLE->disconnect();
+    return;
+  }
+
+  if (serveurContent && clientBLE->isConnected()) {
     uint16_t jusqua = premierIndex + aEnvoyer - 1;
     uint8_t acquit[3] = { 0x03, (uint8_t)(jusqua & 0xFF), (uint8_t)(jusqua >> 8) };
     cCommande->writeValue(acquit, sizeof(acquit), true);
@@ -809,6 +1014,9 @@ static time_t heureDuServeur() {
   clientTls.setCACert(CERTIFICAT_RACINE);
   ouvert = http.begin(clientTls, SERVEUR_URL);
 #else
+  /*  setInsecure() accepte n'importe quel certificat, y compris celui d'un
+   *  intrus qui se ferait passer pour le serveur. Acceptable sur l'établi,
+   *  jamais chez un client. Le démarrage le dit à voix haute. */
   static WiFiClientSecure clientLache;
   clientLache.setInsecure();
   ouvert = (String(SERVEUR_URL).startsWith("https"))
@@ -989,6 +1197,17 @@ void setup() {
     default:               trace("démarrage : autre (%d)",
                                  (int)esp_reset_reason()); break;
   }
+
+#if !VERIFIER_CERTIFICAT
+  /*  Dit une fois par démarrage, et pas à chaque envoi : assez pour qu'on
+   *  ne l'oublie pas, assez peu pour qu'on le lise encore. */
+  trace("");
+  trace("  ATTENTION : certificat du serveur NON vérifié.");
+  trace("  Les relevés et le jeton d'accès partent sans garantie");
+  trace("  sur l'identité du serveur. Établi seulement.");
+  trace("  Chez un client : VERIFIER_CERTIFICAT 1 dans config.h.");
+  trace("");
+#endif
 
   WiFi.onEvent(surEvenementWifi);
   assurerWifi();
