@@ -12,17 +12,17 @@
 
 /* ---------- Réseau ---------- */
 
-#define WIFI_SSID "Freebox-XXXXXX"
-#define WIFI_MDP  "a-remplir"
+#define WIFI_SSID ""
+#define WIFI_MDP  ""
 
 /* ---------- Serveur ---------- */
 
 /* Sur l'établi : l'adresse de votre Mac, en http.
    En service : votre domaine, en https — voir « Le certificat » plus bas. */
-#define SERVEUR_URL "http://192.168.1.20:8080/v1/releves"
+#define SERVEUR_URL ""
 
 /* Le jeton du site. Un par restaurant, jamais dans un dépôt public. */
-#define SERVEUR_JETON "jeton-etabli-123456"
+#define SERVEUR_JETON ""
 
 /* ---------- Cadence ---------- */
 
