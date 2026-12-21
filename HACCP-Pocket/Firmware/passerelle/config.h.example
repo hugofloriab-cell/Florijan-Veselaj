@@ -43,6 +43,11 @@
    512 relevés en JSON feraient 50 Ko, et l'ESP32 n'a pas la mémoire pour
    les tenir en même temps que les piles BLE et Wi-Fi. Ce qui dépasse
    attendra le tour suivant : la sonde ne les efface qu'une fois acquittés. */
+/*  Dérive d'horloge tolérée avant remise à l'heure, en secondes.
+ *  En deçà on n'y touche pas : chaque remise à l'heure coûte une
+ *  écriture BLE, et ne peut se faire que le tampon vide. */
+#define DERIVE_TOLEREE_S 60
+
 #define RELEVES_PAR_ENVOI 60
 
 /* ---------- Le certificat ---------- */

@@ -50,6 +50,15 @@
  */
 
 #include "config.h"
+
+/*  Dérive d'horloge tolérée avant remise à l'heure, en secondes.
+ *
+ *  Défini ici avec une valeur par défaut : un config.h antérieur à ce
+ *  correctif compile sans modification. Pour changer la valeur, la
+ *  définir dans config.h — celle-ci ne s'appliquera plus. */
+#ifndef DERIVE_TOLEREE_S
+  #define DERIVE_TOLEREE_S 60
+#endif
 #include <esp_system.h>
 #include <ArduinoOTA.h>
 
@@ -552,6 +561,21 @@ static void traiter(const SondeVue& vue) {
    *  transfert. Les deux doivent être relevés au même instant. */
   time_t maintenant = time(nullptr);
 
+  /*  L'heure du tic zéro telle que la passerelle la mesure, maintenant.
+   *
+   *  C'est aussi la mesure de la dérive : la sonde publie SA référence,
+   *  on calcule la nôtre, et l'écart entre les deux est tout le temps
+   *  qu'elle a perdu ou gagné depuis son réglage. Gratuit, à chaque
+   *  visite, sans rien demander à personne. */
+  uint32_t origineMesuree = (uint32_t)maintenant - ticsCourants;
+  long derive = 0;
+  if (reference != 0 && maintenant >= 1700000000) {
+    derive = (long)origineMesuree - (long)reference;
+    if (derive > 30 || derive < -30) {
+      trace("  dérive de l'horloge : %+ld s", derive);
+    }
+  }
+
   /*  Régler l'horloge de la sonde si elle ne l'a pas.
    *
    *  Tant qu'elle l'ignore, elle ne sait que compter depuis son réveil, et
@@ -580,6 +604,48 @@ static void traiter(const SondeVue& vue) {
     trace("  horloge réglée sur la sonde");
     delay(150);
     reference = origine;
+  }
+
+  /*  La remettre à l'heure quand elle a dérivé — et pas n'importe quand.
+   *
+   *  Une sonde ne mesure pas le temps, elle le compte : elle additionne
+   *  les secondes qu'elle a DEMANDÉES à son minuteur de veille, pas
+   *  celles qui se sont écoulées. Or ce minuteur est cadencé par
+   *  l'oscillateur RC interne de l'ESP32, dont la fréquence bouge de
+   *  plusieurs pour cent avec la température. Une sonde posée à -18 °C
+   *  et une passerelle à 20 °C ne vieillissent pas à la même vitesse.
+   *  À cela s'ajoute l'arrondi du temps d'éveil, toujours au supérieur.
+   *
+   *  Rien ne corrigeait cela : l'horloge n'était réglée qu'une fois, au
+   *  premier contact, et chaque date valait « référence + tics » pour
+   *  toujours. Sur une semaine la dérive se compte en minutes, sur un an
+   *  en heures — et un registre dont les heures sont fausses ne vaut rien
+   *  devant un inspecteur.
+   *
+   *  Mais SEULEMENT le tampon vide. Changer la référence redate tous les
+   *  relevés encore en attente, puisque leur date se calcule à partir
+   *  d'elle. Un relevé déjà envoyé sous l'ancienne référence et renvoyé
+   *  sous la nouvelle arriverait avec deux dates différentes : l'index
+   *  unique du serveur n'y verrait pas un doublon, et le registre aurait
+   *  deux lignes pour une seule mesure.
+   */
+  else if (reference != 0 && maintenant >= 1700000000 &&
+           (derive > DERIVE_TOLEREE_S || derive < -DERIVE_TOLEREE_S)) {
+    if (attente == 0) {
+      uint8_t regler[5] = { 0x01,
+                            (uint8_t)( origineMesuree        & 0xFF),
+                            (uint8_t)((origineMesuree >>  8) & 0xFF),
+                            (uint8_t)((origineMesuree >> 16) & 0xFF),
+                            (uint8_t)((origineMesuree >> 24) & 0xFF) };
+      cCommande->writeValue(regler, sizeof(regler), true);
+      trace("  horloge remise à l'heure (%+ld s rattrapés)", derive);
+      delay(150);
+      reference = origineMesuree;
+    } else {
+      trace("  dérive à corriger, mais %u relevés en attente : on attend",
+            (unsigned)attente);
+      trace("  (redater maintenant créerait des doublons au registre)");
+    }
   }
 
   if (attente == 0) {
