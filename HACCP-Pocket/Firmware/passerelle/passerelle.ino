@@ -372,6 +372,32 @@ static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
  *  ancien que ce correctif, et l'appelant doit pouvoir le distinguer
  *  d'un zéro franc.
  */
+/*  La réponse est-elle ARRIVÉE EN ENTIER ?
+ *
+ *  `http.getString()` rend ce qui est arrivé, pas ce que le serveur a
+ *  voulu dire. Une connexion coupée en route, un mandataire qui tronque,
+ *  un serveur tué au milieu de sa phrase : on reçoit un morceau, et un
+ *  morceau se lit aussi bien qu'un tout.
+ *
+ *  On exige donc un objet JSON complet : il commence par `{`, il finit
+ *  par `}`, et les deux clés attendues y sont. Faute de quoi on ne sait
+ *  pas ce que le serveur a décidé — et ne pas savoir, c'est ne pas
+ *  acquitter.
+ *
+ *  Ce n'est pas une validation JSON complète, et ça n'a pas à l'être :
+ *  le seul émetteur est notre propre serveur. Ce qu'on cherche à voir,
+ *  c'est une phrase coupée, pas une phrase malveillante.
+ */
+static bool reponseEntiere(const String& corps) {
+  int debut = 0;
+  int fin = (int)corps.length() - 1;
+  while (debut <= fin && isspace((unsigned char)corps[debut])) debut++;
+  while (fin >= debut && isspace((unsigned char)corps[fin]))   fin--;
+  if (fin <= debut) return false;
+  if (corps[debut] != '{' || corps[fin] != '}') return false;
+  return corps.indexOf("\"refuses\"") >= 0 && corps.indexOf("\"ecrits\"") >= 0;
+}
+
 static long lireEntierJson(const String& corps, const char* cle, long defaut) {
   String motif = String("\"") + cle + "\"";
   int i = corps.indexOf(motif);
@@ -505,9 +531,17 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
     /*  Le corps se lit AVANT http.end() : après, la connexion est rendue
      *  et la réponse perdue. */
     String reponse = http.getString();
-    *refuses = lireEntierJson(reponse, "refuses", -1);
-    long ecrits = lireEntierJson(reponse, "ecrits", -1);
-    if (ecrits >= 0) trace("  serveur : %ld écrits, %ld refusés", ecrits, *refuses);
+
+    /*  On ne lit les nombres que si la phrase est entière. Sinon
+     *  `refuses` reste à -1, et la porte d'acquittement refusera. */
+    if (!reponseEntiere(reponse)) {
+      trace("  réponse incomplète (%u octets) : rien ne sera acquitté",
+            (unsigned)reponse.length());
+    } else {
+      *refuses = lireEntierJson(reponse, "refuses", -1);
+      long ecrits = lireEntierJson(reponse, "ecrits", -1);
+      trace("  serveur : %ld écrits, %ld refusés", ecrits, *refuses);
+    }
   }
   http.end();
   return code;
