@@ -703,6 +703,13 @@ static void traiter(const SondeVue& vue) {
    *  normal quand on renvoie un lot déjà reçu dont la réponse s'était
    *  perdue. S'en servir comme critère d'échec ferait boucler la reprise
    *  à l'infini, sans jamais rien acquitter.
+   *
+   *  La règle tient en une phrase : SEUL UN ZÉRO CONFIRMÉ ACQUITTE.
+   *  Un refus acquitte non. Une réponse qui ne dit rien acquitte non
+   *  plus — `refuses` vaut alors -1, et une absence d'information n'est
+   *  pas une bonne nouvelle. C'est la leçon de B02 : le serveur répondait
+   *  déjà 200 en ayant tout jeté. Acquitter faute de savoir, c'est
+   *  reconstruire ce défaut un étage plus haut.
    */
   bool serveurContent = (code >= 200 && code < 300);
 
@@ -715,10 +722,18 @@ static void traiter(const SondeVue& vue) {
   }
 
   if (serveurContent && refuses < 0) {
-    /*  Serveur antérieur à ce correctif, ou relais d'essai : il ne dit pas
-     *  ce qu'il a refusé. On acquitte comme avant, mais on le signale —
-     *  sans cette ligne, l'ancien comportement reviendrait en silence. */
-    trace("  (le serveur ne dit pas les refusés : acquittement à l'aveugle)");
+    /*  Le serveur a répondu 2xx mais sans dire ce qu'il a refusé : clé
+     *  absente, corps tronqué, ou serveur antérieur à ce correctif.
+     *  On ne peut pas distinguer « rien refusé » de « tout refusé ».
+     *  La sonde garde donc tout. Rien n'est perdu : le lot repartira au
+     *  prochain tour, et le serveur rejette les doublons de lui-même.
+     *
+     *  Si cette ligne revient à chaque tour, le serveur en face est trop
+     *  ancien : il doit répondre {"ecrits":N,"refuses":M}. */
+    trace("  NON ACQUITTÉ : le serveur ne dit pas combien il a refusé");
+    trace("  (réponse sans \"refuses\" — serveur à mettre à jour)");
+    clientBLE->disconnect();
+    return;
   }
 
   if (serveurContent && clientBLE->isConnected()) {
