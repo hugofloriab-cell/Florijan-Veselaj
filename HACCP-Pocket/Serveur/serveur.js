@@ -165,13 +165,32 @@ function dansUneTransaction(travail) {
   };
 }
 
+/*  Rend { ecrits, refuses }, et pas seulement `ecrits`.
+ *
+ *  La nuance est tout l'objet du correctif : `ecrits` à zéro est un
+ *  SUCCÈS NORMAL quand la passerelle renvoie un lot déjà reçu — sa
+ *  réponse précédente s'était perdue, l'index unique rejette les
+ *  doublons, rien n'est écrit, et il faut quand même acquitter.
+ *
+ *  Un relevé REFUSÉ, lui, n'entrera jamais, quel que soit le nombre de
+ *  tentatives. Si la passerelle acquitte malgré lui, la sonde le libère
+ *  et il est perdu pour de bon. C'est pour lui seul qu'on compte à part.
+ */
 const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
   const recu = new Date().toISOString();
   let ecrits = 0;
+  let refuses = 0;
 
   for (const lot of lots) {
     const sonde = String(lot.sonde ?? "").slice(0, 32);
-    if (!sonde) continue;
+    if (!sonde) {
+      // Sans identifiant, on ne sait pas à qui ces relevés appartiennent :
+      // on les refuse tous, et on le dit, pour que la sonde les garde.
+      const perdus = Math.max(1, (lot.releves ?? []).length);
+      refuses += perdus;
+      console.warn(`refus : ${perdus} relevé(s) sans identifiant de sonde`);
+      continue;
+    }
 
     // Le dernier relevé RETENU, pas le dernier reçu.
     //
@@ -185,7 +204,14 @@ const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
 
     for (const r of lot.releves ?? []) {
       const mesure = normaliserDate(r.mesure_a);
-      if (!mesure) continue;
+      if (!mesure) {
+        refuses += 1;
+        console.warn(
+          `refus : ${sonde}, date inutilisable ${JSON.stringify(r.mesure_a)}` +
+          ` — horloge de la passerelle ou de la sonde à remettre à l'heure`,
+        );
+        continue;
+      }
 
       if (!dateRetenue || mesure > dateRetenue) {
         retenu = r;
@@ -221,7 +247,7 @@ const enregistrerLot = dansUneTransaction((site, passerelle, lots) => {
     }
   }
 
-  return ecrits;
+  return { ecrits, refuses };
 });
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -318,10 +344,13 @@ const serveur = http.createServer(async (requete, reponse) => {
     if (lots.length === 0) return repondre(reponse, 400, { erreur: "aucune sonde" });
 
     try {
-      const ecrits = enregistrerLot(site, passerelle, lots);
-      // Le 200 n'est rendu qu'ici : la transaction est validée, la
-      // passerelle peut acquitter ses sondes sans rien risquer.
-      return repondre(reponse, 200, { ecrits });
+      const { ecrits, refuses } = enregistrerLot(site, passerelle, lots);
+      // Le 200 n'est rendu qu'ici : la transaction est validée.
+      //
+      // Mais un 200 ne vaut plus permission d'acquitter tout le lot : la
+      // passerelle doit lire `refuses`. Tant qu'il n'est pas à zéro, un
+      // relevé de ce lot n'est entré nulle part et la sonde doit le garder.
+      return repondre(reponse, 200, { ecrits, refuses });
     } catch (erreur) {
       console.error("écriture refusée :", erreur.message);
       return repondre(reponse, 500, { erreur: "écriture refusée" });
