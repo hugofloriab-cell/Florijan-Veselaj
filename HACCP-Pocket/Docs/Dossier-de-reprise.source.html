@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<title>Dossier de reprise — HACCP Pocket</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm 20mm 16mm; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "DejaVu Serif", Georgia, serif;
+    font-size: 10pt; line-height: 1.5; color: #15181c; margin: 0;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, .sur, th, .enc b { font-family: "DejaVu Sans", Helvetica, Arial, sans-serif; }
+
+  .garde { height: 252mm; display: flex; flex-direction: column; justify-content: center; page-break-after: always; }
+  .garde .sur { font-size: 9pt; letter-spacing: .14em; text-transform: uppercase; color: #2d5f8a; font-weight: 700; }
+  .garde h1 { font-size: 27pt; line-height: 1.12; margin: 10px 0 6px; color: #0f2233; }
+  .garde .st { font-size: 12pt; color: #46505a; margin: 0 0 26px; }
+  .garde .meta { border-top: 2px solid #0f2233; padding-top: 14px; font-size: 9.5pt; color: #46505a; }
+  .garde .meta div { margin-bottom: 3px; }
+
+  h2 { page-break-inside: avoid;
+    font-size: 14pt; color: #0f2233; margin: 26px 0 8px; padding-left: 10px;
+    border-left: 4px solid #2d5f8a; page-break-after: avoid;
+  }
+  h3 { font-size: 10.5pt; color: #0f2233; margin: 16px 0 5px; page-break-after: avoid; }
+  p { margin: 0 0 8px; text-align: justify; }
+  ul, ol { margin: 0 0 8px; padding-left: 18px; }
+  li { margin-bottom: 4px; }
+  code, .mono { font-family: "DejaVu Sans Mono", Menlo, monospace; font-size: 8.6pt; background: #f1f3f5; padding: 0 3px; border-radius: 2px; }
+  pre { font-family: "DejaVu Sans Mono", Menlo, monospace; font-size: 8pt; line-height: 1.45;
+        background: #f6f7f9; border-left: 3px solid #c7cdd4; padding: 8px 10px; margin: 0 0 10px;
+        white-space: pre-wrap; word-break: break-word; page-break-inside: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 0 0 12px; font-size: 8.8pt; page-break-inside: avoid; }
+  th { background: #0f2233; color: #fff; text-align: left; padding: 5px 7px; font-size: 8.4pt; font-weight: 600; }
+  td { padding: 5px 7px; border-bottom: 1px solid #dfe3e8; vertical-align: top; }
+  tr:nth-child(even) td { background: #fafbfc; }
+  .enc { background: #f4f7fa; border-left: 4px solid #2d5f8a; padding: 10px 12px; margin: 0 0 12px; page-break-inside: avoid; }
+  .alerte { background: #fdf5f3; border-left: 4px solid #b4463a; }
+  .saut { page-break-before: always; }
+  .leg { font-size: 8.5pt; color: #5c666f; }
+  .som td { border-bottom: 1px dotted #c7cdd4; padding: 4px 0; }
+  .som td:last-child { text-align: right; color: #5c666f; }
+</style>
+<body>
+
+<div class="garde">
+  <div class="sur">Dossier de reprise &mdash; document de transmission</div>
+  <h1>HACCP&nbsp;Pocket</h1>
+  <p class="st">Assistant d&rsquo;hygi&egrave;ne vocal et sondes de temp&eacute;rature connect&eacute;es.<br>
+  Tout ce qu&rsquo;il faut savoir pour reprendre le projet sans son auteur.</p>
+  <div class="meta">
+    <div><b>Arr&ecirc;t&eacute; au</b> 13 d&eacute;cembre 2026</div>
+    <div><b>Auteur du projet</b> Florijan Veselaj</div>
+    <div><b>D&eacute;p&ocirc;t</b> github.com/hugofloriab-cell/Florijan-Veselaj</div>
+    <div><b>Branche de travail</b> claude/ios-swiftui-app-dev-5ahyqs</div>
+    <div><b>Dernier commit d&eacute;crit ici</b> 2ed2713</div>
+  </div>
+</div>
+
+<h2>0. Comment lire ce dossier</h2>
+<p>Ce document s&rsquo;adresse &agrave; quelqu&rsquo;un qui ne conna&icirc;t rien au projet et qui doit pouvoir le reprendre enti&egrave;rement. Il d&eacute;crit ce qui existe, ce qui fonctionne, ce qui ne fonctionne pas, et pourquoi chaque d&eacute;cision a &eacute;t&eacute; prise. Il ne cache aucun &eacute;chec&nbsp;: la section&nbsp;11 est le journal des pannes rencontr&eacute;es et de leurs causes r&eacute;elles, et c&rsquo;est probablement la partie la plus utile du dossier.</p>
+<table class="som">
+  <tr><td>1. Le projet en une page</td><td>ce qu&rsquo;on vend et &agrave; qui</td></tr>
+  <tr><td>2. L&rsquo;architecture, les quatre pi&egrave;ces</td><td>sonde, passerelle, serveur, application</td></tr>
+  <tr><td>3. La cha&icirc;ne de garde</td><td>le principe qui rend le registre opposable</td></tr>
+  <tr><td>4. Le protocole radio</td><td>trames, caract&eacute;ristiques, commandes, drapeaux</td></tr>
+  <tr><td>5. La sonde</td><td>firmware, r&eacute;glages, mode banc</td></tr>
+  <tr><td>6. La passerelle</td><td>firmware, cycle, mise &agrave; jour &agrave; distance</td></tr>
+  <tr><td>7. Le serveur</td><td>routes, base de donn&eacute;es, jetons</td></tr>
+  <tr><td>8. L&rsquo;application iOS</td><td>structure et services</td></tr>
+  <tr><td>9. Le mat&eacute;riel</td><td>composants, c&acirc;blage, r&egrave;gle d&rsquo;installation</td></tr>
+  <tr><td>10. Compiler et t&eacute;l&eacute;verser</td><td>la proc&eacute;dure exacte, r&eacute;glage par r&eacute;glage</td></tr>
+  <tr><td>11. Journal des pannes</td><td>douze pannes, leurs causes, leurs corrections</td></tr>
+  <tr><td>12. &Eacute;tat exact au 13 d&eacute;cembre 2026</td><td>prouv&eacute; / partiel / &agrave; faire</td></tr>
+  <tr><td>13. Ce qui reste &agrave; faire</td><td>dans l&rsquo;ordre, et pourquoi dans cet ordre</td></tr>
+  <tr><td>14. Secrets, comptes et acc&egrave;s</td><td>sans aucune valeur &eacute;crite</td></tr>
+  <tr><td>15. O&ugrave; se trouve quoi</td><td>fichier par fichier</td></tr>
+  <tr><td>16. Les d&eacute;cisions, et pourquoi</td><td>pour ne pas les refaire &agrave; l&rsquo;envers</td></tr>
+</table>
+
+<h2>1. Le projet en une page</h2>
+<p>HACCP&nbsp;Pocket est destin&eacute; aux restaurants ind&eacute;pendants. La r&eacute;glementation sanitaire leur impose de relever et de consigner les temp&eacute;ratures de leurs enceintes froides, de tracer les livraisons, les dates de consommation et les nettoyages. Dans les faits, ces relev&eacute;s sont tenus &agrave; la main sur un carnet, souvent reconstitu&eacute;s de m&eacute;moire, parfois pas du tout.</p>
+<p>Le produit tient en trois promesses&nbsp;: les temp&eacute;ratures se rel&egrave;vent toutes seules, le reste se dicte &agrave; la voix, et le registre mensuel sort en PDF imprimable, fid&egrave;le &agrave; l&rsquo;esprit du papier que les contr&ocirc;leurs connaissent.</p>
+<p>L&rsquo;argument de vente, &eacute;nonc&eacute; par l&rsquo;auteur du projet&nbsp;: <i>&laquo;&nbsp;il faut que ce soit vraiment tr&egrave;s intuitif, il faut que limite tout se fasse tout seul&nbsp;&raquo;</i>. En cuisine, debout, les mains mouill&eacute;es, l&rsquo;utilisateur ne doit avoir aucun choix &agrave; faire.</p>
+<div class="enc">
+  <p style="margin:0"><b>Mod&egrave;le &eacute;conomique.</b> Abonnement mensuel &agrave; trois paliers&nbsp;: logiciel seul&nbsp;; logiciel et sondes&nbsp;; &eacute;quipement complet avec tablette et imprimante d&rsquo;&eacute;tiquettes. Les r&egrave;gles de l&rsquo;App&nbsp;Store interdisant les liens de paiement externes dans l&rsquo;application, le changement de formule et le choix du mat&eacute;riel passent par un parcours d&eacute;di&eacute;, hors de l&rsquo;app. Aucun prix n&rsquo;est fix&eacute; &agrave; ce jour.</p>
+</div>
+
+<h2>2. L&rsquo;architecture &mdash; les quatre pi&egrave;ces</h2>
+<p>Quatre &eacute;l&eacute;ments ind&eacute;pendants. Aucun ne fait confiance au suivant&nbsp;; c&rsquo;est volontaire et c&rsquo;est expliqu&eacute; &agrave; la section&nbsp;3.</p>
+<table>
+  <tr><th style="width:21%">Pi&egrave;ce</th><th style="width:25%">Mat&eacute;riel</th><th>R&ocirc;le</th></tr>
+  <tr><td><b>La sonde</b></td><td>ESP32 + capteur DS18B20 + pile</td><td>Mesure la temp&eacute;rature &agrave; intervalle r&eacute;gulier, horodate, garde en m&eacute;moire, annonce sa pr&eacute;sence en Bluetooth par salves br&egrave;ves, puis se rendort. Une par zone froide.</td></tr>
+  <tr><td><b>La passerelle</b></td><td>ESP32 au secteur</td><td>Balaye le Bluetooth, se connecte aux sondes, aspire leur historique, se connecte au Wi-Fi du restaurant, pousse les relev&eacute;s au serveur, puis acquitte les sondes. Une par &eacute;tablissement.</td></tr>
+  <tr><td><b>Le serveur</b></td><td>Node.js + SQLite</td><td>Re&ccedil;oit, d&eacute;doublonne, &eacute;crit, et ne r&eacute;pond 200 qu&rsquo;une fois la transaction valid&eacute;e. Sert ensuite les relev&eacute;s &agrave; l&rsquo;application.</td></tr>
+  <tr><td><b>L&rsquo;application</b></td><td>iOS / iPad / Mac, SwiftUI</td><td>Affiche, alerte, fait dicter le reste, produit les registres et les affichages obligatoires en PDF.</td></tr>
+</table>
+<pre>  sonde ──BLE──▶ passerelle ──Wi-Fi/HTTP──▶ serveur ──HTTP──▶ application
+    ▲                  │                        │
+    └── acquittement ──┘  (seulement après ◀────┘ réponse 200)</pre>
+
+<h2>3. La cha&icirc;ne de garde</h2>
+<p>C&rsquo;est le c&oelig;ur du projet et le seul argument qui distingue le produit d&rsquo;un thermom&egrave;tre connect&eacute; quelconque. Un registre sanitaire n&rsquo;a de valeur que si personne ne peut y glisser une temp&eacute;rature apr&egrave;s coup, et s&rsquo;il ne perd rien.</p>
+<ol>
+  <li><b>La sonde n&rsquo;efface rien d&rsquo;elle-m&ecirc;me.</b> Un relev&eacute; reste dans sa m&eacute;moire jusqu&rsquo;&agrave; ce qu&rsquo;on lui dise explicitement, par la commande&nbsp;<code>0x03</code>, qu&rsquo;il a &eacute;t&eacute; enregistr&eacute; ailleurs.</li>
+  <li><b>La passerelle n&rsquo;acquitte qu&rsquo;apr&egrave;s r&eacute;ponse du serveur.</b> Si le Wi-Fi tombe, si le serveur refuse, si la r&eacute;ponse se perd&nbsp;: rien n&rsquo;est acquitt&eacute;, et la sonde repr&eacute;sentera le m&ecirc;me lot au tour suivant.</li>
+  <li><b>Le serveur refuse les doublons.</b> Un index unique sur le triplet (site, sonde, instant de mesure) fait qu&rsquo;un lot renvoy&eacute; deux fois n&rsquo;&eacute;crit rien la seconde fois. La passerelle peut donc r&eacute;&eacute;mettre sans risque.</li>
+  <li><b>Le serveur ne r&eacute;pond qu&rsquo;apr&egrave;s avoir &eacute;crit.</b> L&rsquo;&eacute;criture se fait dans une transaction&nbsp;; la r&eacute;ponse part apr&egrave;s le <span class="mono">COMMIT</span>, jamais avant.</li>
+</ol>
+<div class="enc">
+  <p style="margin:0"><b>Cons&eacute;quence &agrave; retenir.</b> Le syst&egrave;me peut perdre du temps, jamais un relev&eacute;. Toute modification future doit pr&eacute;server cette propri&eacute;t&eacute;. Si l&rsquo;on d&eacute;place l&rsquo;acquittement avant la r&eacute;ponse du serveur &laquo;&nbsp;pour aller plus vite&nbsp;&raquo;, on casse tout l&rsquo;int&eacute;r&ecirc;t du produit.</p>
+</div>
+
+<h3>L&rsquo;horodatage, et pourquoi il est compliqu&eacute;</h3>
+<p>La sonde n&rsquo;a pas d&rsquo;horloge temps r&eacute;el. Elle compte des <b>tics</b> depuis son d&eacute;marrage, et ne conna&icirc;t la date que si on la lui donne. La passerelle lui envoie donc une <b>r&eacute;f&eacute;rence</b>&nbsp;: la date&nbsp;Unix qui correspondait &agrave; son tic z&eacute;ro, c&rsquo;est-&agrave;-dire <i>la date actuelle moins le nombre de tics &eacute;coul&eacute;s</i>. Chaque relev&eacute; porte son tic&nbsp;; la date r&eacute;elle se reconstitue par addition.</p>
+<p>Si la sonde n&rsquo;a jamais re&ccedil;u de r&eacute;f&eacute;rence (drapeau <code>HORLOGE_OK</code> &agrave; z&eacute;ro), la passerelle date les relev&eacute;s &agrave; rebours depuis l&rsquo;instant o&ugrave; elle les lit. C&rsquo;est moins pr&eacute;cis mais jamais faux de plus que le d&eacute;lai de collecte.</p>
+
+
+<h2>4. Le protocole radio</h2>
+<p>D&eacute;crit en d&eacute;tail dans <code>Docs/PROTOCOLE-BLE-v2.md</code>. Tous les entiers sont en <b>petit-boutiste</b> (octet de poids faible en premier).</p>
+
+<h3>Identifiants</h3>
+<table>
+  <tr><th style="width:26%">&Eacute;l&eacute;ment</th><th>UUID</th></tr>
+  <tr><td>Service</td><td class="mono">e9ea0001-6d2c-4f8b-9a35-0b7c1d4e5f60</td></tr>
+  <tr><td>&Eacute;tat (lecture)</td><td class="mono">e9ea0002-6d2c-4f8b-9a35-0b7c1d4e5f60</td></tr>
+  <tr><td>Historique (lecture)</td><td class="mono">e9ea0003-6d2c-4f8b-9a35-0b7c1d4e5f60</td></tr>
+  <tr><td>Commande (&eacute;criture)</td><td class="mono">e9ea0004-6d2c-4f8b-9a35-0b7c1d4e5f60</td></tr>
+</table>
+<p>Le nom annonc&eacute; par une sonde commence par <code>HACCP-</code> suivi de quatre caract&egrave;res. Exemple rencontr&eacute; pendant les essais&nbsp;: <code>HACCP-C456</code>.</p>
+
+<h3>Trame d&rsquo;annonce (donn&eacute;es constructeur, identifiant 0xFFFF)</h3>
+<p>Plac&eacute;e dans la <b>r&eacute;ponse de scan</b>, pas dans l&rsquo;annonce principale. Elle permet de conna&icirc;tre l&rsquo;&eacute;tat d&rsquo;une sonde sans s&rsquo;y connecter.</p>
+<table>
+  <tr><th style="width:14%">Octet</th><th style="width:10%">v1</th><th style="width:10%">v2</th><th>Contenu</th></tr>
+  <tr><td>0</td><td>oui</td><td>oui</td><td>version du protocole (1 ou 2)</td></tr>
+  <tr><td>1&ndash;2</td><td>oui</td><td>oui</td><td>temp&eacute;rature &times;100, entier <b>sign&eacute;</b></td></tr>
+  <tr><td>3</td><td>oui</td><td>oui</td><td>pile en %</td></tr>
+  <tr><td>4&ndash;5</td><td>oui</td><td>oui</td><td>relev&eacute;s en attente</td></tr>
+  <tr><td>6</td><td>oui</td><td>oui</td><td>drapeaux</td></tr>
+  <tr><td>7&ndash;8</td><td>&mdash;</td><td>oui</td><td>humidit&eacute; &times;100, entier non sign&eacute;</td></tr>
+</table>
+<div class="enc alerte">
+  <p style="margin:0"><b>R&egrave;gle absolue.</b> On reconna&icirc;t la version d&rsquo;une trame <b>par sa longueur</b>, jamais par l&rsquo;octet de version. Une sonde ancienne enverra toujours 7&nbsp;octets&nbsp;; une r&eacute;cente, 9. Un lecteur qui se fie &agrave; l&rsquo;octet&nbsp;0 cassera le jour o&ugrave; les deux g&eacute;n&eacute;rations cohabiteront dans la m&ecirc;me cuisine.</p>
+</div>
+
+<h3>Caract&eacute;ristique d&rsquo;&eacute;tat (20&nbsp;octets en v1, 22 en v2)</h3>
+<table>
+  <tr><th style="width:16%">Octet</th><th>Contenu</th></tr>
+  <tr><td>0</td><td>version</td></tr>
+  <tr><td>1</td><td>drapeaux</td></tr>
+  <tr><td>2&ndash;3</td><td>tension de la pile, en millivolts</td></tr>
+  <tr><td>4</td><td>pile en %</td></tr>
+  <tr><td>5</td><td>intervalle de mesure, en minutes</td></tr>
+  <tr><td>6&ndash;7</td><td>derni&egrave;re temp&eacute;rature &times;100</td></tr>
+  <tr><td>8&ndash;9</td><td>relev&eacute;s en attente</td></tr>
+  <tr><td>10&ndash;13</td><td>tics &eacute;coul&eacute;s depuis le d&eacute;marrage</td></tr>
+  <tr><td>14&ndash;17</td><td>r&eacute;f&eacute;rence Unix (date du tic z&eacute;ro), 0 si inconnue</td></tr>
+  <tr><td>18&ndash;19</td><td>d&eacute;calage d&rsquo;&eacute;talonnage &times;100</td></tr>
+  <tr><td>20&ndash;21</td><td>derni&egrave;re humidit&eacute; &times;100 <span class="leg">(v2 seulement)</span></td></tr>
+</table>
+
+<h3>Caract&eacute;ristique d&rsquo;historique</h3>
+<p>En-t&ecirc;te de 4&nbsp;octets&nbsp;: index de d&eacute;part (2&nbsp;octets) puis nombre d&rsquo;entr&eacute;es (2&nbsp;octets). Puis N entr&eacute;es de 8&nbsp;octets en v1, 10 en v2.</p>
+<table>
+  <tr><th style="width:14%">Octet</th><th style="width:10%">v1</th><th style="width:10%">v2</th><th>Contenu</th></tr>
+  <tr><td>0&ndash;3</td><td>oui</td><td>oui</td><td>tics</td></tr>
+  <tr><td>4&ndash;5</td><td>oui</td><td>oui</td><td>temp&eacute;rature &times;100</td></tr>
+  <tr><td>6</td><td>oui</td><td>oui</td><td>pile %</td></tr>
+  <tr><td>7</td><td>oui</td><td>oui</td><td>drapeaux</td></tr>
+  <tr><td>8&ndash;9</td><td>&mdash;</td><td>oui</td><td>humidit&eacute; &times;100</td></tr>
+</table>
+
+<h3>Commandes (&eacute;criture)</h3>
+<table>
+  <tr><th style="width:12%">Code</th><th style="width:34%">Charge utile</th><th>Effet</th></tr>
+  <tr><td class="mono">0x01</td><td>r&eacute;f&eacute;rence Unix (4&nbsp;octets)</td><td>R&egrave;gle l&rsquo;horloge. La valeur est la date du <b>tic z&eacute;ro</b>, pas la date actuelle.</td></tr>
+  <tr><td class="mono">0x02</td><td>index de d&eacute;part (2&nbsp;octets)</td><td>Demande le d&eacute;versement de l&rsquo;historique &agrave; partir de cet index.</td></tr>
+  <tr><td class="mono">0x03</td><td>index acquitt&eacute; (2&nbsp;octets)</td><td><b>Acquittement.</b> Autorise la sonde &agrave; lib&eacute;rer tout ce qui pr&eacute;c&egrave;de cet index.</td></tr>
+  <tr><td class="mono">0x04</td><td>minutes (2&nbsp;octets)</td><td>Change l&rsquo;intervalle de mesure.</td></tr>
+  <tr><td class="mono">0x05</td><td>d&eacute;calage &times;100 (2&nbsp;octets)</td><td>Correction d&rsquo;&eacute;talonnage, appliqu&eacute;e &agrave; chaque mesure.</td></tr>
+  <tr><td class="mono">0x06</td><td>min (2) + max (2), centi-&deg;C</td><td>Seuils de temp&eacute;rature d&eacute;clenchant <code>ALERTE_T</code>.</td></tr>
+  <tr><td class="mono">0x07</td><td>dur&eacute;e</td><td>Maintient la sonde &eacute;veill&eacute;e (configuration, diagnostic).</td></tr>
+  <tr><td class="mono">0x08</td><td>texte</td><td>Nomme l&rsquo;emplacement de la sonde.</td></tr>
+  <tr><td class="mono">0x09</td><td>min (2) + max (2), centi-%</td><td>Seuils d&rsquo;humidit&eacute; (v2).</td></tr>
+</table>
+
+<h3>Drapeaux</h3>
+<table>
+  <tr><th style="width:12%">Bit</th><th style="width:26%">Nom</th><th>Sens</th></tr>
+  <tr><td class="mono">0x01</td><td>HORLOGE_OK</td><td>La sonde a re&ccedil;u une r&eacute;f&eacute;rence de temps&nbsp;: ses dates sont absolues.</td></tr>
+  <tr><td class="mono">0x02</td><td>ALERTE_T</td><td>Temp&eacute;rature hors des seuils.</td></tr>
+  <tr><td class="mono">0x04</td><td>PILE_FAIBLE</td><td>Pile &agrave; remplacer.</td></tr>
+  <tr><td class="mono">0x08</td><td>TAMPON_PLEIN</td><td>La m&eacute;moire est pleine&nbsp;: les plus anciens relev&eacute;s vont &ecirc;tre &eacute;cras&eacute;s. Signe que la passerelle ne collecte plus.</td></tr>
+  <tr><td class="mono">0x10</td><td>CAPTEUR_HS</td><td>Le capteur de temp&eacute;rature ne r&eacute;pond pas. La temp&eacute;rature vaut alors <code>0x8000</code>.</td></tr>
+  <tr><td class="mono">0x20</td><td>REVEIL_MANUEL</td><td>R&eacute;veil provoqu&eacute; par le bouton, pas par la minuterie.</td></tr>
+  <tr><td class="mono">0x40</td><td>HYGRO_HS</td><td>Capteur d&rsquo;humidit&eacute; muet (v2).</td></tr>
+  <tr><td class="mono">0x80</td><td>ALERTE_HR</td><td>Humidit&eacute; hors des seuils (v2).</td></tr>
+</table>
+<p class="leg">Valeurs d&rsquo;absence&nbsp;: temp&eacute;rature <code>0x8000</code> (entier sign&eacute;, soit &minus;327,68&nbsp;&deg;C, impossible), humidit&eacute; <code>0xFFFF</code>.</p>
+
+
+<h2>5. La sonde</h2>
+<p><b>Fichier</b> <code>Firmware/sonde-haccp/sonde-haccp.ino</code>, 1&nbsp;296&nbsp;lignes. R&eacute;glages dans un <code>config.h</code> voisin, qui n&rsquo;est pas dans le d&eacute;p&ocirc;t.</p>
+<p><b>Biblioth&egrave;ques requises</b>&nbsp;: <code>OneWire</code> et <code>DallasTemperature</code>, &agrave; installer depuis le gestionnaire de biblioth&egrave;ques de l&rsquo;Arduino&nbsp;IDE.</p>
+
+<h3>Le cycle</h3>
+<p>La sonde est con&ccedil;ue pour l&rsquo;endormissement profond. Entre deux mesures, le processeur est &eacute;teint&nbsp;; seule une minuterie tr&egrave;s basse consommation continue de tourner. Au r&eacute;veil, le programme reprend <b>depuis le d&eacute;but</b>&nbsp;: il n&rsquo;y a pas de boucle qui dure.</p>
+<ol>
+  <li>R&eacute;veil par la minuterie.</li>
+  <li>Mesure de la temp&eacute;rature, correction par le d&eacute;calage d&rsquo;&eacute;talonnage.</li>
+  <li>&Eacute;criture dans le tampon circulaire, en m&eacute;moire RTC.</li>
+  <li>Un cycle sur N (r&eacute;glable)&nbsp;: allumage du Bluetooth, annonce pendant quelques secondes, puis extinction.</li>
+  <li>Retour en sommeil profond.</li>
+</ol>
+
+<h3>Les deux m&eacute;moires, et ce qu&rsquo;elles survivent</h3>
+<table>
+  <tr><th style="width:26%">M&eacute;moire</th><th style="width:28%">Contenu</th><th>Survit &agrave;</th></tr>
+  <tr><td>M&eacute;moire RTC <span class="leg">(<code>RTC_DATA_ATTR</code>)</span></td><td>L&rsquo;horloge en tics, le tampon de relev&eacute;s (environ 2,3&nbsp;Ko)</td><td>Au sommeil profond. <b>Pas</b> &agrave; une coupure d&rsquo;alimentation.</td></tr>
+  <tr><td>M&eacute;moire flash <span class="leg">(<code>Preferences</code>, NVS)</span></td><td>Intervalle, d&eacute;calage d&rsquo;&eacute;talonnage, seuils, nom d&rsquo;emplacement</td><td>&Agrave; tout, y compris au d&eacute;branchement.</td></tr>
+</table>
+<p>Un marqueur <code>MAGIE</code> (<span class="mono">0x48414331</span>, &laquo;&nbsp;HAC1&nbsp;&raquo;) est &eacute;crit en m&eacute;moire RTC. S&rsquo;il est absent au d&eacute;marrage, c&rsquo;est que l&rsquo;alimentation a &eacute;t&eacute; coup&eacute;e&nbsp;: le tampon est reparti de z&eacute;ro.</p>
+
+<h3>R&eacute;glages du <code>config.h</code> de la sonde</h3>
+<table>
+  <tr><th style="width:36%">R&eacute;glage</th><th style="width:18%">En service</th><th>R&ocirc;le</th></tr>
+  <tr><td class="mono">INTERVALLE_MINUTES</td><td>30</td><td>P&eacute;riode entre deux mesures.</td></tr>
+  <tr><td class="mono">FENETRE_ANNONCE_S</td><td>15</td><td>Dur&eacute;e pendant laquelle la sonde se laisse voir et joindre.</td></tr>
+  <tr><td class="mono">ANNONCE_UN_CYCLE_SUR</td><td>6</td><td>Elle n&rsquo;annonce qu&rsquo;un r&eacute;veil sur six, soit toutes les trois heures.</td></tr>
+  <tr><td class="mono">PUISSANCE_BLE</td><td>ESP_PWR_LVL_N0</td><td>Puissance d&rsquo;&eacute;mission radio.</td></tr>
+  <tr><td class="mono">BROCHE_SONDE</td><td>&mdash;</td><td>Broche du bus un fil du DS18B20.</td></tr>
+  <tr><td class="mono">OFFSET_ETALONNAGE_CENTI</td><td>0</td><td>Correction en centi&egrave;mes de degr&eacute;.</td></tr>
+  <tr><td class="mono">MODE_BANC</td><td>0</td><td>1 d&eacute;sactive le sommeil profond pour pouvoir observer au moniteur s&eacute;rie.</td></tr>
+  <tr><td class="mono">PILE_SIMULEE</td><td>0</td><td>1 annonce 100&nbsp;% tant que le circuit de mesure n&rsquo;est pas mont&eacute;.</td></tr>
+</table>
+<p><b>R&eacute;glages utilis&eacute;s pendant les essais</b>&nbsp;: intervalle 1&nbsp;minute, fen&ecirc;tre 60&nbsp;secondes, annonce &agrave; chaque cycle, puissance <code>ESP_PWR_LVL_N9</code>, mode banc et pile simul&eacute;e activ&eacute;s. Ces valeurs vident une pile en quelques jours&nbsp;: elles ne doivent jamais partir chez un client.</p>
+
+<div class="enc alerte">
+  <p style="margin:0"><b>D&eacute;faut connu, non corrig&eacute;.</b> En mode banc, la ligne <code>horloge += (millis() / 1000) + secondes;</code> compte deux fois le temps &eacute;coul&eacute;&nbsp;: l&rsquo;horloge de la sonde avance environ deux fois trop vite. Sans cons&eacute;quence en service, puisque le sommeil profond remet <code>millis()</code> &agrave; z&eacute;ro &agrave; chaque r&eacute;veil, mais c&rsquo;est une source de confusion garantie lors des essais. &Agrave; corriger avant de s&rsquo;en servir pour mesurer quoi que ce soit.</p>
+</div>
+
+
+<h2>6. La passerelle</h2>
+<p><b>Fichiers</b> <code>Firmware/passerelle/passerelle.ino</code> (1&nbsp;043&nbsp;lignes) et <code>Firmware/passerelle/config.h</code> (97&nbsp;lignes). Le <code>config.h</code> <b>est</b> dans le d&eacute;p&ocirc;t, avec des valeurs d&rsquo;exemple&nbsp;: <code>Freebox-XXXXXX</code>, <code>a-remplir</code>. Les vraies valeurs ne sortent jamais du poste de travail.</p>
+
+<h3>Le tour, r&eacute;p&eacute;t&eacute; ind&eacute;finiment</h3>
+<ol>
+  <li>Balayage Bluetooth pendant <code>DUREE_BALAYAGE_S</code> secondes.</li>
+  <li>Toute annonce dont le nom commence par <code>HACCP-</code> est retenue, avec son adresse, son type d&rsquo;adresse et sa puissance re&ccedil;ue.</li>
+  <li>Pour chaque sonde vue&nbsp;: connexion (trois tentatives), lecture de l&rsquo;&eacute;tat, puis de l&rsquo;historique.</li>
+  <li>Si la passerelle conna&icirc;t l&rsquo;heure et que la sonde ne l&rsquo;a pas, elle envoie la commande&nbsp;<code>0x01</code>.</li>
+  <li>Connexion Wi-Fi, envoi d&rsquo;un lot de <code>RELEVES_PAR_ENVOI</code> relev&eacute;s au maximum.</li>
+  <li>Sur r&eacute;ponse 2xx uniquement&nbsp;: commande <code>0x03</code> vers la sonde.</li>
+  <li>Fen&ecirc;tre de mise &agrave; jour &agrave; distance, puis pause, puis on recommence.</li>
+</ol>
+
+<h3>R&eacute;glages du <code>config.h</code> de la passerelle</h3>
+<table>
+  <tr><th style="width:32%">R&eacute;glage</th><th style="width:16%">Valeur</th><th>R&ocirc;le et pi&egrave;ge associ&eacute;</th></tr>
+  <tr><td class="mono">NOM_PASSERELLE</td><td>PASS-01</td><td>Accompagne chaque relev&eacute; sur le serveur. Indispensable le jour o&ugrave; un site en compte deux.</td></tr>
+  <tr><td class="mono">WIFI_SSID / WIFI_MDP</td><td>&agrave; remplir</td><td>Le Wi-Fi doit &ecirc;tre en 2,4&nbsp;GHz&nbsp;: l&rsquo;ESP32 classique ne voit pas le 5&nbsp;GHz.</td></tr>
+  <tr><td class="mono">SERVEUR_URL</td><td>&agrave; remplir</td><td>Sur l&rsquo;&eacute;tabli, l&rsquo;adresse IP du Mac. Elle change&nbsp;: c&rsquo;est une cause de panne r&eacute;currente.</td></tr>
+  <tr><td class="mono">SERVEUR_JETON</td><td>&agrave; remplir</td><td>Un jeton par restaurant. Jamais dans un d&eacute;p&ocirc;t public.</td></tr>
+  <tr><td class="mono">DUREE_BALAYAGE_S</td><td>4</td><td><b>Volontairement court.</b> Une sonde n&rsquo;&eacute;coute que quelques secondes apr&egrave;s son r&eacute;veil&nbsp;: balayer vingt secondes, c&rsquo;est rappeler quelqu&rsquo;un d&eacute;j&agrave; reparti.</td></tr>
+  <tr><td class="mono">PAUSE_ENTRE_TOURS_S</td><td>5</td><td>Pause entre deux tours.</td></tr>
+  <tr><td class="mono">RELEVES_PAR_ENVOI</td><td>60</td><td>Au-del&agrave;, l&rsquo;ESP32 n&rsquo;a pas la m&eacute;moire pour tenir le JSON en m&ecirc;me temps que les piles BLE et Wi-Fi. Le reste attend&nbsp;: rien n&rsquo;est perdu.</td></tr>
+  <tr><td class="mono">VERIFIER_CERTIFICAT</td><td>0</td><td>0 sur l&rsquo;&eacute;tabli. <b>&Agrave; passer &agrave; 1 avant toute mise en service</b>&nbsp;: la racine Let&rsquo;s&nbsp;Encrypt est d&eacute;j&agrave; incluse dans le fichier.</td></tr>
+  <tr><td class="mono">TRACE</td><td>1</td><td>Journal d&eacute;taill&eacute; sur le moniteur s&eacute;rie.</td></tr>
+</table>
+
+<h3>L&rsquo;heure</h3>
+<p>Deux sources, dans cet ordre&nbsp;: NTP sur <code>fr.pool.ntp.org</code> avec huit secondes de patience&nbsp;; &agrave; d&eacute;faut, l&rsquo;en-t&ecirc;te <span class="mono">Date</span> de la r&eacute;ponse HTTP du serveur, analys&eacute;e &agrave; la main. Le repli a &eacute;t&eacute; ajout&eacute; parce que certaines box filtrent le port&nbsp;123&nbsp;: sur la Freebox utilis&eacute;e pendant les essais, NTP ne r&eacute;pondait jamais, alors qu&rsquo;il fonctionnait imm&eacute;diatement via le partage de connexion d&rsquo;un iPhone.</p>
+<p>Tant qu&rsquo;aucune heure n&rsquo;est connue, la passerelle <b>conserve</b> les relev&eacute;s au lieu de les dater approximativement, et affiche &laquo;&nbsp;heure inconnue, on garde tout pour le tour suivant&nbsp;&raquo;.</p>
+
+<h3>Mise &agrave; jour &agrave; distance</h3>
+<p>La passerelle ouvre une fen&ecirc;tre <code>ArduinoOTA</code> &agrave; chaque tour, prot&eacute;g&eacute;e par un mot de passe (<code>MDP_OTA</code>). Au d&eacute;but d&rsquo;un transfert, le Bluetooth est enti&egrave;rement &eacute;teint (<code>BLEDevice::deinit(true)</code>) pour lib&eacute;rer l&rsquo;antenne, et la fen&ecirc;tre reste ouverte tant que le transfert dure.</p>
+<pre>python3 ~/Library/Arduino15/packages/esp32/hardware/esp32/*/tools/espota.py \
+  -i &lt;adresse IP de la passerelle&gt; -p 3232 -a '&lt;mot de passe OTA&gt;' \
+  -f Firmware/passerelle/build/*/passerelle.ino.bin</pre>
+<div class="enc alerte">
+  <p style="margin:0"><b>Limite majeure.</b> Cette m&eacute;thode exige d&rsquo;&ecirc;tre <b>sur le m&ecirc;me r&eacute;seau local</b> que la passerelle. Chez un client, &agrave; des kilom&egrave;tres, elle est inutilisable. Il faut la remplacer par un m&eacute;canisme de &laquo;&nbsp;tirage&nbsp;&raquo;&nbsp;: la passerelle interroge p&eacute;riodiquement le serveur, apprend qu&rsquo;une version plus r&eacute;cente existe, et va la chercher elle-m&ecirc;me. Ce travail n&rsquo;est pas fait.</p>
+</div>
+
+
+<h2>7. Le serveur</h2>
+<p><b>Fichiers</b> <code>Serveur/serveur.js</code> (377&nbsp;lignes), <code>Serveur/essai-local.py</code> (86&nbsp;lignes, un relais d&rsquo;essai qui affiche les relev&eacute;s sans rien stocker), <code>Serveur/INSTALLATION.md</code>.</p>
+<p>Aucune d&eacute;pendance &agrave; installer. Le serveur utilise <code>node:sqlite</code>, int&eacute;gr&eacute; &agrave; Node depuis la version&nbsp;22.5, et le module HTTP natif. Il d&eacute;marre ainsi&nbsp;:</p>
+<pre>JETONS=mon-site:un-secret-long node serveur.js</pre>
+<p>Variables d&rsquo;environnement&nbsp;: <code>PORT</code> (8080 par d&eacute;faut), <code>BASE</code> (<code>./haccp.sqlite</code>), <code>JETONS</code> (liste <span class="mono">site:jeton</span> s&eacute;par&eacute;e par des virgules). Sans jeton, le serveur refuse de d&eacute;marrer.</p>
+
+<h3>Routes</h3>
+<table>
+  <tr><th style="width:12%">M&eacute;thode</th><th style="width:24%">Chemin</th><th>R&ocirc;le</th></tr>
+  <tr><td>GET</td><td class="mono">/v1/sante</td><td>V&eacute;rifier que le serveur r&eacute;pond.</td></tr>
+  <tr><td>POST</td><td class="mono">/v1/releves</td><td>D&eacute;p&ocirc;t d&rsquo;un lot par une passerelle. R&eacute;pond le nombre d&rsquo;&eacute;critures r&eacute;ellement faites.</td></tr>
+  <tr><td>GET</td><td class="mono">/v1/releves</td><td>Lecture par l&rsquo;application, avec un param&egrave;tre <code>depuis</code> au format ISO&nbsp;8601.</td></tr>
+  <tr><td>GET</td><td class="mono">/v1/sondes</td><td>&Eacute;tat courant de chaque sonde du site.</td></tr>
+</table>
+<p>Toutes les routes exigent un en-t&ecirc;te <span class="mono">Authorization: Bearer &lt;jeton&gt;</span>. Un appel sans jeton re&ccedil;oit 401&nbsp;; ce comportement a &eacute;t&eacute; v&eacute;rifi&eacute;.</p>
+
+<h3>Base de donn&eacute;es</h3>
+<p>Deux tables. <code>releve</code> conserve l&rsquo;historique complet&nbsp;; <code>sonde</code> ne garde que le dernier &eacute;tat connu de chaque sonde, pour que l&rsquo;application n&rsquo;ait pas &agrave; parcourir l&rsquo;historique.</p>
+<pre>CREATE TABLE releve (
+  id TEXT PRIMARY KEY, site TEXT, sonde TEXT,
+  mesure_a TEXT,     -- ISO 8601, UTC
+  centi INTEGER,     -- température ×100, NULL si capteur muet
+  humidite INTEGER, pile INTEGER, drapeaux INTEGER,
+  recu_a TEXT, passerelle TEXT );
+
+CREATE UNIQUE INDEX releve_unique ON releve (site, sonde, mesure_a);</pre>
+<p>Cet index unique est l&rsquo;anti-doublon de la cha&icirc;ne de garde. L&rsquo;insertion se fait en <span class="mono">INSERT OR IGNORE</span>&nbsp;: un lot renvoy&eacute; n&rsquo;&eacute;crit rien et le serveur r&eacute;pond <span class="mono">0 écrits</span>, ce qui est un succ&egrave;s, pas une erreur.</p>
+<p>Deux r&eacute;glages SQLite m&eacute;ritent d&rsquo;&ecirc;tre conserv&eacute;s&nbsp;: <span class="mono">journal_mode = WAL</span>, sans quoi l&rsquo;application qui consulte pendant qu&rsquo;une passerelle pousse re&ccedil;oit un <i>database is locked</i> &mdash; et les deux se croisent pr&eacute;cis&eacute;ment au coup de feu&nbsp;; et <span class="mono">synchronous = NORMAL</span>.</p>
+<p>Les transactions sont &eacute;crites &agrave; la main (<span class="mono">BEGIN IMMEDIATE</span>, <span class="mono">COMMIT</span>, <span class="mono">ROLLBACK</span>) parce que <code>node:sqlite</code> n&rsquo;offre pas d&rsquo;enveloppe &eacute;quivalente &agrave; celle de <code>better-sqlite3</code>.</p>
+
+<h3>Essais effectu&eacute;s</h3>
+<ul>
+  <li>D&eacute;p&ocirc;t de deux relev&eacute;s&nbsp;: <span class="mono">{"ecrits":2}</span>.</li>
+  <li>Le m&ecirc;me d&eacute;p&ocirc;t r&eacute;p&eacute;t&eacute;&nbsp;: <span class="mono">{"ecrits":0}</span>. D&eacute;doublonnage confirm&eacute;.</li>
+  <li>Relecture&nbsp;: les deux lignes reviennent.</li>
+  <li>Appel sans jeton&nbsp;: 401.</li>
+  <li>Le 10 d&eacute;cembre 2026, 173 relev&eacute;s remont&eacute;s depuis une vraie sonde, par lots de 60, tous acquitt&eacute;s.</li>
+</ul>
+
+
+<h2>8. L&rsquo;application iOS</h2>
+<p>154 fichiers Swift, 47&nbsp;767 lignes, dans <code>HACCPPocket/</code>. SwiftUI et SwiftData, architecture MVVM, cible iOS&nbsp;17 et plus. <b>Le fichier <code>.xcodeproj</code> n&rsquo;est pas dans le d&eacute;p&ocirc;t</b>&nbsp;: il faut l&rsquo;ouvrir depuis le poste de l&rsquo;auteur, ou recr&eacute;er un projet Xcode autour des sources.</p>
+<table>
+  <tr><th style="width:24%">Dossier</th><th>Contenu</th></tr>
+  <tr><td><code>App/</code></td><td>Point d&rsquo;entr&eacute;e, cycle de vie.</td></tr>
+  <tr><td><code>Models/</code></td><td>Mod&egrave;les SwiftData.</td></tr>
+  <tr><td><code>ViewModels/</code></td><td>Logique de pr&eacute;sentation.</td></tr>
+  <tr><td><code>Views/</code></td><td>Une soixantaine de vues, plus <code>DesignSystem.swift</code>.</td></tr>
+  <tr><td><code>Services/</code></td><td>36 services&nbsp;: sondes, voix, PDF, &eacute;tiquettes, sauvegarde, abonnement.</td></tr>
+  <tr><td><code>Resources/</code></td><td>Ressources et traductions.</td></tr>
+</table>
+
+<h3>Les quatre services qui touchent aux sondes &mdash; la zone &agrave; relire en priorit&eacute;</h3>
+<table>
+  <tr><th style="width:34%">Fichier</th><th>R&ocirc;le</th></tr>
+  <tr><td><code>ProbeBluetooth.swift</code></td><td>D&eacute;couverte, connexion, lecture des caract&eacute;ristiques. Le plus gros des quatre.</td></tr>
+  <tr><td><code>ProbeProtocol.swift</code></td><td>Analyse des trames. <b>C&rsquo;est ici que la r&egrave;gle &laquo;&nbsp;par longueur, jamais par version&nbsp;&raquo; doit &ecirc;tre respect&eacute;e.</b></td></tr>
+  <tr><td><code>ProbeRecorder.swift</code></td><td>Enregistrement des relev&eacute;s, d&eacute;doublonnage c&ocirc;t&eacute; application.</td></tr>
+  <tr><td><code>ProbeAlerting.swift</code></td><td>D&eacute;clenchement des alertes de seuil.</td></tr>
+</table>
+
+<h3>Autres services notables</h3>
+<ul>
+  <li><code>PDFReportService.swift</code> &mdash; les registres mensuels et les affichages obligatoires.</li>
+  <li><code>AllergenSheetService.swift</code> &mdash; l&rsquo;affichage des quatorze all&egrave;rg&egrave;nes.</li>
+  <li><code>IntegrityService.swift</code> &mdash; contr&ocirc;les d&rsquo;int&eacute;grit&eacute; du registre.</li>
+  <li><code>VoiceKeychain.swift</code> &mdash; <b>les cl&eacute;s d&rsquo;API vivent dans le trousseau</b>, jamais dans le code ni dans <code>UserDefaults</code>.</li>
+  <li><code>ElevenLabsVoice.swift</code>, <code>PiperNarrator.swift</code>, <code>VoicePack.swift</code> &mdash; synth&egrave;se vocale, en ligne et hors ligne.</li>
+  <li><code>SubscriptionManager.swift</code> &mdash; abonnement, essai de quatorze jours.</li>
+</ul>
+
+<h3>Refonte en cours</h3>
+<p>D&eacute;cision prise le 13&nbsp;d&eacute;cembre 2026&nbsp;: ramener l&rsquo;application &agrave; <b>deux &eacute;crans</b>. Un &eacute;cran <i>Assistant</i>, qui absorbe l&rsquo;ancien &eacute;cran &laquo;&nbsp;Aujourd&rsquo;hui&nbsp;&raquo; et affiche l&rsquo;urgent au m&ecirc;me endroit&nbsp;; un &eacute;cran <i>Registre</i>, d&rsquo;o&ugrave; les r&eacute;glages sont accessibles par une ic&ocirc;ne. Tout le reste passe derri&egrave;re ces deux portes. Le travail porte d&rsquo;abord sur <code>DesignSystem.swift</code> et les composants partag&eacute;s. L&rsquo;identit&eacute; visuelle de l&rsquo;assistant n&rsquo;est pas arr&ecirc;t&eacute;e.</p>
+
+
+<h2>9. Le mat&eacute;riel</h2>
+<h3>Une sonde</h3>
+<table>
+  <tr><th style="width:40%">Composant</th><th>Remarque</th></tr>
+  <tr><td>Carte ESP32 (ESP32 Dev Module)</td><td>Celle utilis&eacute;e pendant les essais&nbsp;: puce ESP32-D0WD-V3.</td></tr>
+  <tr><td>Capteur DS18B20 &eacute;tanche</td><td>Bus &laquo;&nbsp;un fil&nbsp;&raquo;&nbsp;: plusieurs capteurs peuvent partager un seul c&acirc;ble, sur des dizaines de m&egrave;tres.</td></tr>
+  <tr><td>R&eacute;sistance 4,7&nbsp;k&Omega;</td><td><b>Obligatoire</b>, entre la ligne de donn&eacute;es et le 3,3&nbsp;V. Sans elle, le capteur reste muet.</td></tr>
+  <tr><td>Pile et porte-pile</td><td>Le circuit de mesure de la tension n&rsquo;est pas encore mont&eacute;&nbsp;: la sonde annonce 100&nbsp;% en permanence.</td></tr>
+</table>
+<p>Pour la version&nbsp;2 du protocole, un capteur d&rsquo;humidit&eacute; <b>SHT40</b> en I&sup2;C est recommand&eacute; dans la documentation du projet, avec deux tirages de 4,7&nbsp;k&Omega; sur SDA (GPIO&nbsp;21) et SCL (GPIO&nbsp;22). Le DHT22 a &eacute;t&eacute; &eacute;cart&eacute;&nbsp;: deux secondes par mesure et quinze microamp&egrave;res en veille, contre huit millisecondes et 0,08&nbsp;microamp&egrave;re pour le SHT40.</p>
+
+<h3>Une passerelle</h3>
+<p>Une carte ESP32 identique, aliment&eacute;e en permanence par un bloc secteur USB. Pas de pile&nbsp;: elle doit &eacute;couter en continu.</p>
+
+<h3>G&eacute;n&eacute;ration suivante</h3>
+<p>Cinq cartes d&rsquo;un mod&egrave;le &agrave; tr&egrave;s basse consommation (famille Seeed XIAO nRF54) ont &eacute;t&eacute; achet&eacute;es pour viser une autonomie en ann&eacute;es et une meilleure travers&eacute;e des portes de chambre froide. Elles disposent d&rsquo;un connecteur d&rsquo;antenne externe. Rien n&rsquo;a encore &eacute;t&eacute; mont&eacute; dessus.</p>
+
+<div class="enc">
+  <p style="margin:0"><b>R&egrave;gle d&rsquo;installation, apprise &agrave; l&rsquo;essai.</b> La port&eacute;e radio a caus&eacute; la quasi-totalit&eacute; des pannes du 10&nbsp;d&eacute;cembre. Une liaison &agrave; &minus;46&nbsp;dBm fonctionne sans incident&nbsp;; &agrave; &minus;76&nbsp;dBm elle d&eacute;croche sans cesse. <b>La passerelle se pose pr&egrave;s de la box&nbsp;; les sondes vont o&ugrave; elles doivent aller.</b> L&rsquo;inverse ne fonctionne pas. &Agrave; noter toutefois qu&rsquo;une connexion Bluetooth a &eacute;t&eacute; &eacute;tablie avec succ&egrave;s &agrave; &minus;96&nbsp;dBm&nbsp;: la puissance re&ccedil;ue indique une tendance, pas un seuil.</p>
+</div>
+
+
+<h2>10. Compiler et t&eacute;l&eacute;verser</h2>
+<p>Arduino&nbsp;IDE, paquet ESP32 d&rsquo;Espressif en version&nbsp;3.3.12.</p>
+<h3>R&eacute;glages du menu Outils</h3>
+<table>
+  <tr><th style="width:34%">R&eacute;glage</th><th style="width:30%">Valeur</th><th>Pourquoi</th></tr>
+  <tr><td>Board</td><td>ESP32 Dev Module</td><td>&mdash;</td></tr>
+  <tr><td>Partition Scheme</td><td>Minimal SPIFFS<br><span class="leg">(1,9&nbsp;Mo APP avec OTA)</span></td><td>Le croquis de la passerelle p&egrave;se 1,86&nbsp;Mo, soit 94&nbsp;% des 1&nbsp;966&nbsp;080&nbsp;octets disponibles. Le sch&eacute;ma par d&eacute;faut (1,31&nbsp;Mo) le refuse&nbsp;; &laquo;&nbsp;Huge APP&nbsp;&raquo; passe mais supprime la mise &agrave; jour &agrave; distance.</td></tr>
+  <tr><td>Upload Speed</td><td><b>115200</b></td><td>&Agrave; 921600, l&rsquo;outil &eacute;choue avec <i>Unable to verify flash chip connection</i>. Ce r&eacute;glage est propre &agrave; chaque croquis&nbsp;: il faut le refaire pour la sonde comme pour la passerelle.</td></tr>
+</table>
+
+<h3>Deux pi&egrave;ges de l&rsquo;environnement, co&ucirc;teux en temps</h3>
+<ul>
+  <li><b>Le carnet de croquis ne doit pas &ecirc;tre dans <code>~/Documents</code></b> si ce dossier est synchronis&eacute; par iCloud. L&rsquo;installation d&rsquo;une biblioth&egrave;que &eacute;choue alors avec <i>destination dir already exists</i>, et <code>ls</code> r&eacute;pond <i>Interrupted system call</i>. Le carnet a &eacute;t&eacute; d&eacute;plac&eacute; vers <code>~/Developer/Arduino</code>.</li>
+  <li><b>L&rsquo;Arduino&nbsp;IDE ins&egrave;re ses prototypes de fonctions</b> juste avant la premi&egrave;re d&eacute;finition de fonction du fichier. Toute structure utilis&eacute;e par une fonction doit donc &ecirc;tre d&eacute;clar&eacute;e avant celle-ci, sans quoi la compilation &eacute;choue sur un type qui existe pourtant plus bas.</li>
+</ul>
+
+<h2>11. Journal des pannes</h2>
+<p>Douze pannes r&eacute;elles, leur cause et leur correction. La plupart ont co&ucirc;t&eacute; plusieurs heures.</p>
+<table>
+  <tr><th style="width:30%">Sympt&ocirc;me</th><th style="width:34%">Cause r&eacute;elle</th><th>Correction</th></tr>
+  <tr><td><span class="mono">'SondeVue' does not name a type</span></td><td>Les prototypes g&eacute;n&eacute;r&eacute;s par l&rsquo;IDE &eacute;taient plac&eacute;s avant la d&eacute;finition des structures.</td><td>D&eacute;clarations anticip&eacute;es en t&ecirc;te de fichier.</td></tr>
+  <tr><td>Croquis trop gros, 136&nbsp;%</td><td>Bluetooth, Wi-Fi et TLS r&eacute;unis p&egrave;sent 1,79&nbsp;Mo.</td><td>Changement de sch&eacute;ma de partition.</td></tr>
+  <tr><td><span class="mono">Unable to verify flash chip connection</span></td><td>Vitesse de t&eacute;l&eacute;versement &agrave; 921600.</td><td>Repasser &agrave; 115200.</td></tr>
+  <tr><td>Conversion refus&eacute;e sur <span class="mono">getAddressType()</span></td><td>Cette fonction renvoie un <span class="mono">uint8_t</span> dans cette version du paquet ESP32.</td><td>Conversion explicite vers <span class="mono">esp_ble_addr_type_t</span>.</td></tr>
+  <tr><td>NTP ne r&eacute;pond jamais</td><td>La box filtre le port&nbsp;123. Via le partage de connexion d&rsquo;un iPhone, NTP fonctionnait imm&eacute;diatement.</td><td>Repli sur l&rsquo;en-t&ecirc;te <span class="mono">Date</span> du serveur.</td></tr>
+  <tr><td>Relev&eacute;s dat&eacute;s 40&nbsp;minutes dans le futur</td><td>La commande <code>0x01</code> attend la date du tic z&eacute;ro, et on lui envoyait la date courante.</td><td>Envoyer la date courante <b>moins</b> les tics d&eacute;j&agrave; &eacute;coul&eacute;s.</td></tr>
+  <tr><td>Tempête de <span class="mono">statut 6</span>, <span class="mono">sta is connecting, cannot set config</span></td><td>La logique de reprise coupait la connexion pendant qu&rsquo;elle s&rsquo;&eacute;tablissait.</td><td>Huit secondes de patience avant toute coupure, et reconnexion automatique activ&eacute;e.</td></tr>
+  <tr><td>Connexion Bluetooth refus&eacute;e, trois essais sur trois</td><td>Deux causes successives&nbsp;: la distance, puis un balayage de 20&nbsp;secondes plus long que la fen&ecirc;tre d&rsquo;annonce de 15&nbsp;secondes de la sonde.</td><td>Rapprocher la passerelle&nbsp;; r&eacute;duire le balayage et se connecter imm&eacute;diatement.</td></tr>
+  <tr><td>Mise &agrave; jour &agrave; distance&nbsp;: <span class="mono">échec (3)</span>, puis arr&ecirc;t vers 35&nbsp;%</td><td>La fen&ecirc;tre OTA de dix secondes se refermait au milieu du transfert.</td><td>Garder la fen&ecirc;tre ouverte tant que le transfert dure&nbsp;; &eacute;teindre le Bluetooth pendant ce temps.</td></tr>
+  <tr><td><span class="mono">better-sqlite3</span> ne compile pas</td><td>Node&nbsp;26 a chang&eacute; l&rsquo;API V8 utilis&eacute;e par cette biblioth&egrave;que native.</td><td>Passage &agrave; <code>node:sqlite</code>&nbsp;: plus aucune d&eacute;pendance &agrave; compiler.</td></tr>
+  <tr><td><span class="mono">OneWire.h: No such file</span></td><td>Carnet de croquis dans un dossier synchronis&eacute; par iCloud.</td><td>D&eacute;placer le carnet hors de <code>~/Documents</code>.</td></tr>
+  <tr><td>Serveur injoignable depuis la passerelle</td><td>Trois causes successives&nbsp;: l&rsquo;adresse IP du Mac avait chang&eacute;&nbsp;; le pare-feu macOS&nbsp;; un r&eacute;seau invit&eacute; isolant ses clients.</td><td>R&eacute;server une adresse fixe pour le serveur dans la box.</td></tr>
+</table>
+<div class="enc">
+  <p style="margin:0"><b>Deux le&ccedil;ons de m&eacute;thode.</b> D&rsquo;abord&nbsp;: remplacer les hypoth&egrave;ses par des faits instrument&eacute;s. Les codes de refus Wi-Fi, la raison du dernier red&eacute;marrage, la puissance re&ccedil;ue et la liste des appareils entendus ont &agrave; chaque fois tranch&eacute; en quelques minutes ce que les suppositions discutaient depuis une heure. Ensuite&nbsp;: plusieurs diagnostics initiaux se sont r&eacute;v&eacute;l&eacute;s faux &mdash; la carte accus&eacute;e &agrave; tort, l&rsquo;alimentation soup&ccedil;onn&eacute;e &agrave; tort, un seuil de port&eacute;e affirm&eacute; puis d&eacute;menti par une connexion &agrave; &minus;96&nbsp;dBm.</p>
+</div>
+
+
+<h2>12. &Eacute;tat exact au 13 d&eacute;cembre 2026</h2>
+<table>
+  <tr><th style="width:30%">&Eacute;l&eacute;ment</th><th style="width:18%">&Eacute;tat</th><th>Preuve, ou ce qui manque</th></tr>
+  <tr><td>Programme de la sonde</td><td>Prouv&eacute; au banc</td><td>Rel&egrave;ve, horodate, garde en m&eacute;moire, rend son historique.</td></tr>
+  <tr><td>Programme de la passerelle</td><td>Prouv&eacute; au banc</td><td>&Eacute;coute, collecte, se connecte, envoie, acquitte.</td></tr>
+  <tr><td>Serveur de collecte</td><td>Prouv&eacute;</td><td>173 relev&eacute;s, doublons rejet&eacute;s, 401 sans jeton.</td></tr>
+  <tr><td>Application iOS</td><td>Partiel</td><td>47&nbsp;767 lignes&nbsp;; refonte en deux &eacute;crans en cours.</td></tr>
+  <tr><td>Mise &agrave; jour &agrave; distance</td><td>Partiel</td><td>Fonctionne sur le r&eacute;seau local uniquement.</td></tr>
+  <tr><td>Commande vocale</td><td>Partiel</td><td>Cl&eacute; du fournisseur de voix &agrave; r&eacute;g&eacute;n&eacute;rer.</td></tr>
+  <tr><td>Tenue au froid</td><td>&Agrave; faire</td><td>Aucun essai en chambre froide porte ferm&eacute;e.</td></tr>
+  <tr><td>Autonomie sur pile</td><td>&Agrave; faire</td><td>Circuit de mesure non mont&eacute;, dur&eacute;e jamais mesur&eacute;e.</td></tr>
+  <tr><td>Raccordement au Wi-Fi du client</td><td>&Agrave; faire</td><td>Le client n&rsquo;a aucun moyen de le faire seul.</td></tr>
+  <tr><td>Signe de vie de la passerelle</td><td>&Agrave; faire</td><td>Une passerelle muette ressemble &agrave; une cuisine sans alerte.</td></tr>
+  <tr><td>Chiffrement du transport</td><td>&Agrave; faire</td><td>Le code sait le faire&nbsp;; il est d&eacute;sactiv&eacute; et le serveur n&rsquo;a pas de certificat.</td></tr>
+  <tr><td>Imprimante d&rsquo;&eacute;tiquettes</td><td>&Agrave; faire</td><td>Ni kit retenu, ni compatibilit&eacute; Brother essay&eacute;e.</td></tr>
+</table>
+
+<h2>13. Ce qui reste &agrave; faire</h2>
+<h3>Pour qualifier le mat&eacute;riel &mdash; ne co&ucirc;te que du temps et un frigo</h3>
+<ol>
+  <li>Poser une sonde dans un frigo, <b>porte ferm&eacute;e</b>, et v&eacute;rifier que la passerelle l&rsquo;entend encore. C&rsquo;est l&rsquo;essai qui d&eacute;cide de tout&nbsp;: une porte m&eacute;tallique est une cage de Faraday.</li>
+  <li>Comparer la mesure &agrave; un thermom&egrave;tre de r&eacute;f&eacute;rence au froid, puis r&eacute;gler <code>OFFSET_ETALONNAGE_CENTI</code>. Un capteur juste &agrave; 20&nbsp;&deg;C peut d&eacute;river &agrave; 3&nbsp;&deg;C.</li>
+  <li>Laisser tourner 72&nbsp;heures sans y toucher, puis compter les relev&eacute;s manquants.</li>
+  <li>Couper la box une heure et v&eacute;rifier qu&rsquo;aucun relev&eacute; n&rsquo;est perdu.</li>
+  <li>Monter le circuit de mesure de la pile et relever l&rsquo;autonomie r&eacute;elle.</li>
+</ol>
+<h3>Pour installer chez quelqu&rsquo;un d&rsquo;autre</h3>
+<ol start="6">
+  <li>&Eacute;crire le portail de raccordement&nbsp;: la passerelle cr&eacute;e son propre r&eacute;seau au d&eacute;marrage, le restaurateur s&rsquo;y connecte avec son t&eacute;l&eacute;phone, choisit son Wi-Fi et saisit sa cl&eacute;.</li>
+  <li>Ajouter un signe de vie p&eacute;riodique, et c&ocirc;t&eacute; serveur une alerte au silence.</li>
+  <li>Remplacer la mise &agrave; jour par &laquo;&nbsp;pouss&eacute;e locale&nbsp;&raquo; par une mise &agrave; jour tir&eacute;e depuis le serveur.</li>
+</ol>
+<h3>Pour vendre</h3>
+<ol start="9">
+  <li>Passer <code>VERIFIER_CERTIFICAT</code> &agrave; 1 et donner un certificat au serveur.</li>
+  <li>Terminer la refonte en deux &eacute;crans.</li>
+  <li>R&eacute;g&eacute;n&eacute;rer la cl&eacute; du fournisseur de voix.</li>
+  <li>Trancher la forme juridique et r&eacute;diger la note de transparence sur les donn&eacute;es.</li>
+  <li>Instruire le co&ucirc;t du marquage de conformit&eacute; exig&eacute; pour vendre un appareil radio dans l&rsquo;Union europ&eacute;enne.</li>
+  <li>Fixer les prix, ce qui suppose de savoir ce qu&rsquo;un restaurateur paie aujourd&rsquo;hui pour tenir ses relev&eacute;s.</li>
+</ol>
+
+
+<h2>14. Secrets, comptes et acc&egrave;s</h2>
+<p>Aucune valeur n&rsquo;est &eacute;crite dans ce document, et aucune ne doit l&rsquo;&ecirc;tre.</p>
+<table>
+  <tr><th style="width:30%">Secret</th><th style="width:28%">O&ugrave; il vit</th><th>&Eacute;tat</th></tr>
+  <tr><td>Cl&eacute; Wi-Fi du site</td><td><code>config.h</code> local de la passerelle</td><td>Jamais dans le d&eacute;p&ocirc;t. Le fichier versionn&eacute; ne contient que des exemples.</td></tr>
+  <tr><td>Mot de passe de mise &agrave; jour &agrave; distance</td><td><code>config.h</code> local</td><td>Idem.</td></tr>
+  <tr><td>Jeton du site</td><td><code>config.h</code> local c&ocirc;t&eacute; passerelle, variable d&rsquo;environnement <code>JETONS</code> c&ocirc;t&eacute; serveur</td><td>Un par restaurant.</td></tr>
+  <tr><td>Cl&eacute; du fournisseur de voix</td><td>Trousseau iOS, via <code>VoiceKeychain.swift</code></td><td><b>&Agrave; r&eacute;g&eacute;n&eacute;rer</b>&nbsp;: la pr&eacute;c&eacute;dente a &eacute;t&eacute; expos&eacute;e au cours d&rsquo;un &eacute;change.</td></tr>
+  <tr><td>Compte d&eacute;veloppeur Apple</td><td>&mdash;</td><td>99&nbsp;&euro; par an.</td></tr>
+</table>
+<div class="enc alerte">
+  <p style="margin:0"><b>R&egrave;gle de travail.</b> Un secret &eacute;crit dans une conversation, un message ou une capture d&rsquo;&eacute;cran n&rsquo;est plus un secret&nbsp;: il doit &ecirc;tre r&eacute;g&eacute;n&eacute;r&eacute;. Les cl&eacute;s se saisissent dans le trousseau ou dans un fichier local, jamais ailleurs.</p>
+</div>
+
+<h2>15. O&ugrave; se trouve quoi</h2>
+<table>
+  <tr><th style="width:40%">Chemin</th><th>Contenu</th></tr>
+  <tr><td><code>Firmware/sonde-haccp/sonde-haccp.ino</code></td><td>Le programme de la sonde, 1&nbsp;296&nbsp;lignes.</td></tr>
+  <tr><td><code>Firmware/passerelle/passerelle.ino</code></td><td>Le programme de la passerelle, 1&nbsp;043&nbsp;lignes.</td></tr>
+  <tr><td><code>Firmware/passerelle/config.h</code></td><td>Les r&eacute;glages, avec des valeurs d&rsquo;exemple.</td></tr>
+  <tr><td><code>Serveur/serveur.js</code></td><td>Le serveur de collecte, 377&nbsp;lignes.</td></tr>
+  <tr><td><code>Serveur/essai-local.py</code></td><td>Relais d&rsquo;essai&nbsp;: affiche les relev&eacute;s re&ccedil;us sans rien stocker.</td></tr>
+  <tr><td><code>Serveur/INSTALLATION.md</code></td><td>Comment d&eacute;marrer le serveur.</td></tr>
+  <tr><td><code>Docs/PROTOCOLE-BLE-v2.md</code></td><td>Le protocole radio, version faisant foi.</td></tr>
+  <tr><td><code>Revue/LISEZ-MOI.md</code></td><td>Guide de relecture du code&nbsp;: par o&ugrave; commencer et quoi chercher.</td></tr>
+  <tr><td><code>HACCPPocket/</code></td><td>L&rsquo;application, 154 fichiers Swift.</td></tr>
+  <tr><td><code>Tools/generer-voix.py</code></td><td>G&eacute;n&eacute;ration des paquets de voix hors ligne.</td></tr>
+  <tr><td><code>Branding/</code></td><td>Ic&ocirc;nes d&rsquo;application.</td></tr>
+</table>
+<p class="leg">Le <code>config.h</code> de la sonde et le <code>.xcodeproj</code> de l&rsquo;application ne sont pas dans le d&eacute;p&ocirc;t.</p>
+
+<h2>16. Les d&eacute;cisions, et pourquoi</h2>
+<p>&Agrave; lire avant de changer quoi que ce soit. Chacune de ces d&eacute;cisions a une raison que le code seul ne dit pas.</p>
+<table>
+  <tr><th style="width:38%">D&eacute;cision</th><th>Raison</th></tr>
+  <tr><td>La sonde n&rsquo;efface qu&rsquo;apr&egrave;s acquittement</td><td>Un registre r&eacute;glementaire ne peut pas avoir de trous. C&rsquo;est tout l&rsquo;int&eacute;r&ecirc;t du produit.</td></tr>
+  <tr><td>Index unique sur (site, sonde, instant)</td><td>Permet &agrave; la passerelle de r&eacute;&eacute;mettre sans crainte quand une r&eacute;ponse se perd.</td></tr>
+  <tr><td>Horodatage par tics et r&eacute;f&eacute;rence</td><td>La sonde n&rsquo;a pas d&rsquo;horloge. Dater &agrave; la r&eacute;ception introduirait une erreur &eacute;gale au d&eacute;lai de collecte, qui peut &ecirc;tre de plusieurs heures.</td></tr>
+  <tr><td>Reconna&icirc;tre les trames par leur longueur</td><td>Deux g&eacute;n&eacute;rations de sondes cohabiteront dans la m&ecirc;me cuisine.</td></tr>
+  <tr><td>Un jeton par site, en variable d&rsquo;environnement</td><td>Le code part dans un d&eacute;p&ocirc;t&nbsp;; les jetons non. Et un jeton compromis n&rsquo;expose qu&rsquo;un restaurant.</td></tr>
+  <tr><td><code>node:sqlite</code> plut&ocirc;t qu&rsquo;une d&eacute;pendance native</td><td>Le serveur doit pouvoir s&rsquo;installer sur n&rsquo;importe quelle machine, sans cha&icirc;ne de compilation.</td></tr>
+  <tr><td>Balayage court c&ocirc;t&eacute; passerelle</td><td>Une sonde sur pile n&rsquo;&eacute;coute que quelques secondes. Balayer longtemps, c&rsquo;est rater le rendez-vous.</td></tr>
+  <tr><td>Soixante relev&eacute;s par envoi</td><td>Au-del&agrave;, l&rsquo;ESP32 manque de m&eacute;moire. Le reste attend le tour suivant sans rien perdre.</td></tr>
+  <tr><td>La passerelle pr&egrave;s de la box</td><td>Mesur&eacute; sur le terrain&nbsp;: c&rsquo;est la marge radio, et non les r&eacute;glages, qui d&eacute;cide du succ&egrave;s.</td></tr>
+  <tr><td>Deux &eacute;crans dans l&rsquo;application</td><td>En cuisine, debout, les mains mouill&eacute;es&nbsp;: aucun choix &agrave; faire.</td></tr>
+  <tr><td>Pas de pilote en restaurant avant la qualification au banc</td><td>Pr&eacute;senter un dispositif non qualifi&eacute;, c&rsquo;est user le seul r&eacute;seau de contacts dont le projet dispose.</td></tr>
+</table>
+
+<div class="enc" style="margin-top:22px">
+  <p style="margin:0"><b>Le mot de la fin, pour qui reprend.</b> La cha&icirc;ne technique fonctionne&nbsp;: 173 relev&eacute;s sont all&eacute;s d&rsquo;une sonde &agrave; une base de donn&eacute;es sans en perdre ni en inventer un seul. Ce qui s&eacute;pare ce prototype d&rsquo;un produit n&rsquo;est pas du code difficile&nbsp;: c&rsquo;est un frigo, une porte ferm&eacute;e, et trois jours de patience. Commencez par l&agrave;.</p>
+</div>
+
+</body></html>

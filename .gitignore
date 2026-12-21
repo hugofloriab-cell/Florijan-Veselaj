@@ -1,0 +1,16 @@
+**/.DS_Store
+**/.env*
+**/config.h
+**/secrets.*
+**/*.pem
+**/*.key
+**/Donnees/
+**/Sauvegardes/
+**/*.sqlite*
+**/*.db*
+**/__pycache__/
+**/DerivedData/
+**/xcuserdata/
+**/build/
+**/*.bin
+**/*.elf
