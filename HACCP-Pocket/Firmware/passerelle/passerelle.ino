@@ -340,8 +340,45 @@ static void surHistorique(BLERemoteCharacteristic*, uint8_t* donnees,
 /* Rend le code HTTP, ou 0 si la requête n'a pas abouti.
    Zéro n'est pas un échec du serveur : c'est un échec du réseau, et dans
    les deux cas on n'acquitte pas. */
+/*  Lit un entier dans la réponse du serveur, sans bibliothèque JSON.
+ *
+ *  La réponse tient en trente octets — {"ecrits":12,"refuses":0} — et
+ *  embarquer un analyseur complet pour ça coûterait plus de flash que
+ *  tout le reste du fichier. On cherche la clé, on saute le deux-points,
+ *  on lit les chiffres.
+ *
+ *  Rend `defaut` si la clé est absente : c'est le cas d'un serveur plus
+ *  ancien que ce correctif, et l'appelant doit pouvoir le distinguer
+ *  d'un zéro franc.
+ */
+static long lireEntierJson(const String& corps, const char* cle, long defaut) {
+  String motif = String("\"") + cle + "\"";
+  int i = corps.indexOf(motif);
+  if (i < 0) return defaut;
+
+  i += motif.length();
+  while (i < (int)corps.length() && (corps[i] == ' ' || corps[i] == ':')) i++;
+
+  bool negatif = (i < (int)corps.length() && corps[i] == '-');
+  if (negatif) i++;
+
+  if (i >= (int)corps.length() || !isdigit(corps[i])) return defaut;
+
+  long valeur = 0;
+  while (i < (int)corps.length() && isdigit(corps[i])) {
+    valeur = valeur * 10 + (corps[i] - '0');
+    i++;
+  }
+  return negatif ? -valeur : valeur;
+}
+
+/*  `refuses` ressort par le paramètre : le nombre de relevés que le
+ *  serveur a refusé d'écrire, et qu'il refusera toujours. -1 veut dire
+ *  « le serveur ne l'a pas dit ». */
 static int pousser(const char* nomSonde, uint32_t ticsCourants,
-                   uint32_t reference, uint16_t combien, time_t maintenant) {
+                   uint32_t reference, uint16_t combien, time_t maintenant,
+                   long* refuses) {
+  if (refuses) *refuses = -1;
   String corps;
   corps.reserve(128 + combien * 110);
   corps  = "{\"passerelle\":\"" NOM_PASSERELLE "\",\"sondes\":[{\"sonde\":\"";
@@ -438,7 +475,16 @@ static int pousser(const char* nomSonde, uint32_t ticsCourants,
   http.addHeader("Authorization", "Bearer " SERVEUR_JETON);
 
   int code = http.POST(corps);
-  if (code <= 0) trace("  envoi échoué : %s", http.errorToString(code).c_str());
+  if (code <= 0) {
+    trace("  envoi échoué : %s", http.errorToString(code).c_str());
+  } else if (refuses) {
+    /*  Le corps se lit AVANT http.end() : après, la connexion est rendue
+     *  et la réponse perdue. */
+    String reponse = http.getString();
+    *refuses = lireEntierJson(reponse, "refuses", -1);
+    long ecrits = lireEntierJson(reponse, "ecrits", -1);
+    if (ecrits >= 0) trace("  serveur : %ld écrits, %ld refusés", ecrits, *refuses);
+  }
   http.end();
   return code;
 }
@@ -560,12 +606,41 @@ static void traiter(const SondeVue& vue) {
   }
 
   uint16_t aEnvoyer = (nbRecus > RELEVES_PAR_ENVOI) ? RELEVES_PAR_ENVOI : nbRecus;
-  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant);
+  long refuses = -1;
+  int code = pousser(vue.nom, ticsCourants, reference, aEnvoyer, maintenant, &refuses);
   trace("  %u relevés envoyés, code %d", (unsigned)aEnvoyer, code);
 
-  /* ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
-     serveur efface dans la sonde des relevés que personne n'a reçus. */
-  if (code >= 200 && code < 300 && clientBLE->isConnected()) {
+  /*  ET SEULEMENT MAINTENANT. Un acquittement envoyé avant la réponse du
+   *  serveur efface dans la sonde des relevés que personne n'a reçus.
+   *
+   *  Le code HTTP ne suffit pas. Le serveur peut rendre 200 en ayant
+   *  refusé un relevé du lot — une date inutilisable, par exemple. Celui-là
+   *  n'entrera jamais, et l'acquitter le fait disparaître de la sonde :
+   *  perdu sans trace. On regarde donc `refuses`.
+   *
+   *  Et surtout PAS `ecrits` : zéro écrit est un succès parfaitement
+   *  normal quand on renvoie un lot déjà reçu dont la réponse s'était
+   *  perdue. S'en servir comme critère d'échec ferait boucler la reprise
+   *  à l'infini, sans jamais rien acquitter.
+   */
+  bool serveurContent = (code >= 200 && code < 300);
+
+  if (serveurContent && refuses > 0) {
+    trace("  NON ACQUITTÉ : %ld relevé(s) refusés par le serveur", refuses);
+    trace("  la sonde les garde ; on réessaiera au prochain tour");
+    trace("  (le journal du serveur dit lequel et pourquoi)");
+    clientBLE->disconnect();
+    return;
+  }
+
+  if (serveurContent && refuses < 0) {
+    /*  Serveur antérieur à ce correctif, ou relais d'essai : il ne dit pas
+     *  ce qu'il a refusé. On acquitte comme avant, mais on le signale —
+     *  sans cette ligne, l'ancien comportement reviendrait en silence. */
+    trace("  (le serveur ne dit pas les refusés : acquittement à l'aveugle)");
+  }
+
+  if (serveurContent && clientBLE->isConnected()) {
     uint16_t jusqua = premierIndex + aEnvoyer - 1;
     uint8_t acquit[3] = { 0x03, (uint8_t)(jusqua & 0xFF), (uint8_t)(jusqua >> 8) };
     cCommande->writeValue(acquit, sizeof(acquit), true);

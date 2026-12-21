@@ -72,8 +72,12 @@ class Relais(BaseHTTPRequestHandler):
                       f"  pile {r.get('pile')} %  drapeaux {r.get('drapeaux')}")
 
         recus += total
+        # `refuses` autant que `ecrits` : le relais d'essai doit parler le
+        # même langage que le vrai serveur, sinon la passerelle acquitte à
+        # l'aveugle sur l'établi et le correctif n'est jamais éprouvé.
+        # Ce relais n'écarte aucun relevé : il n'en refuse donc jamais.
         print(f"  → 200, {total} acceptés ({recus} depuis le démarrage)")
-        self._repondre(200, {"ecrits": total})
+        self._repondre(200, {"ecrits": total, "refuses": 0})
 
     def log_message(self, *_):
         pass          # la sortie par défaut noierait les relevés
