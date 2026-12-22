@@ -821,6 +821,48 @@ static void diagnosticWifi() {
   }
 }
 
+/*  Choisir soi-même la borne, au lieu de laisser la box choisir.
+ *
+ *  Une box récente regroupe ses bandes sous un seul nom et oriente les
+ *  appareils d'une bande à l'autre. Un téléphone suit. L'ESP32, qui ne
+ *  connaît que le 2,4 GHz, se fait renvoyer vers une bande qu'il ne voit
+ *  pas : l'échange d'authentification commence et n'aboutit jamais —
+ *  motif 2, « authentification expirée », en boucle, avec une clé pourtant
+ *  juste (une mauvaise clé donnerait 15 ou 202, pas 2).
+ *
+ *  Le remède : balayer, choisir soi-même la borne la plus forte qui porte
+ *  ce nom, et s'y accrocher par son adresse et son canal. La box ne peut
+ *  plus rien proposer d'autre.
+ */
+static uint8_t borneAdresse[6];
+static int32_t borneCanal = 0;
+
+static bool chercherBorne() {
+  int n = WiFi.scanNetworks();
+  int     choisi = -1;
+  int32_t force  = -1000;
+
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != String(WIFI_SSID)) continue;
+    if (WiFi.RSSI(i) > force) { force = WiFi.RSSI(i); choisi = i; }
+  }
+
+  if (choisi < 0) {
+    WiFi.scanDelete();
+    trace("Wi-Fi : « %s » introuvable au balayage", WIFI_SSID);
+    return false;
+  }
+
+  memcpy(borneAdresse, WiFi.BSSID(choisi), 6);
+  borneCanal = WiFi.channel(choisi);
+  trace("Wi-Fi : borne %02X:%02X:%02X:%02X:%02X:%02X, canal %d, %d dBm",
+        borneAdresse[0], borneAdresse[1], borneAdresse[2],
+        borneAdresse[3], borneAdresse[4], borneAdresse[5],
+        (int)borneCanal, (int)force);
+  WiFi.scanDelete();
+  return true;
+}
+
 static uint8_t echecsWifi = 0;
 static bool     otaPret     = false;   /* défini ici : assurerWifi le remet à faux */
 static volatile bool otaEnCours = false;  /* un transfert est commencé, on ne lâche pas */
@@ -919,7 +961,19 @@ static void assurerWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);                 /* une passerelle au secteur ne dort pas */
   WiFi.setAutoReconnect(true);          /* qu'elle se rattrape sans nous */
-  WiFi.begin(WIFI_SSID, WIFI_MDP);
+
+  /*  Baisser l'émission avant d'associer.
+   *
+   *  Le pic d'émission à pleine puissance dépasse 300 mA. Une prise USB
+   *  d'ordinateur avec un câble long ne suit pas toujours : la tension
+   *  tombe le temps de l'échange, et l'authentification expire — le même
+   *  motif 2, pour une cause entièrement différente. 13 dBm porte encore
+   *  à travers deux cloisons et tire bien moins.
+   */
+  WiFi.setTxPower(WIFI_POWER_13dBm);
+
+  if (chercherBorne()) WiFi.begin(WIFI_SSID, WIFI_MDP, borneCanal, borneAdresse, true);
+  else                 WiFi.begin(WIFI_SSID, WIFI_MDP);
 
   uint32_t limite = millis() + 20000;
   while (WiFi.status() != WL_CONNECTED && millis() < limite) delay(250);
