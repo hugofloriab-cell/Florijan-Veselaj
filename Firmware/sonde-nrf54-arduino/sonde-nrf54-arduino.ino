@@ -155,6 +155,19 @@ static void poserLesTrames() {
 void setup() {
   Serial.begin(115200);
 
+  /*  Sur ces cartes, le port série passe par l'USB : `Serial.begin` rend
+   *  la main tout de suite, mais le lien met une seconde à s'établir.
+   *  Tout ce qui est écrit avant est perdu — d'où un moniteur vide qui
+   *  laisse croire que la carte ne démarre pas.
+   *
+   *  On attend donc, mais pas indéfiniment : une sonde posée dans un
+   *  frigo n'a aucun ordinateur au bout du câble, et elle ne doit pas
+   *  rester bloquée là pour autant. Deux secondes, puis on continue. */
+  for (uint32_t debut = millis(); !Serial && millis() - debut < 2000; ) {
+    delay(10);
+  }
+  delay(200);   /* le temps que le moniteur du Mac s'accroche */
+
   Bluefruit.begin();
   Bluefruit.setTxPower(4);
 
