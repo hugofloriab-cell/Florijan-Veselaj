@@ -26,6 +26,7 @@
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_log.h>
 #include <driver/gpio.h>
 #include <Preferences.h>
 #if defined(CONFIG_IDF_TARGET_ESP32)
@@ -211,6 +212,14 @@ static void reglagesEnregistrer() {
 /* ============ Chien de garde : les fonctions ============ */
 
 static void armerChienDeGarde() {
+  /* Le coeur Arduino arme deja le chien de garde : esp_task_wdt_init() refuse
+     alors, et la pile ESP-IDF l'ecrit en rouge sur le port serie — « TWDT
+     already initialized », juste avant la premiere ligne utile. Ce n'est pas
+     une panne, c'est le chemin normal, et une ligne rouge au demarrage fait
+     chercher un probleme la ou il n'y en a pas. On fait donc taire cette
+     etiquette-la, le temps de la bascule. */
+  esp_log_level_set("task_wdt", ESP_LOG_NONE);
+
   esp_task_wdt_config_t reglage = {
     .timeout_ms     = CHIEN_DE_GARDE_S * 1000,
     .idle_core_mask = 0,          /* les taches de repos ne nous concernent pas */
@@ -223,6 +232,8 @@ static void armerChienDeGarde() {
     esp_task_wdt_reconfigure(&reglage);
 
   esp_task_wdt_add(NULL);         /* la tache courante est celle qu'on surveille */
+
+  esp_log_level_set("task_wdt", ESP_LOG_WARN);
 }
 
 static inline void caresserChienDeGarde() {
@@ -349,6 +360,22 @@ static uint32_t lireU32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* Instant du reveil, pour que l'horloge annoncee suive le temps qui passe
+   pendant que la sonde est eveillee. */
+static uint32_t debutMs = 0;
+
+/* rtcTics n'avance qu'a la toute fin du cycle, apres la fermeture de la
+   fenetre radio. Annoncer sa valeur brute pendant qu'on parle, c'est donner
+   une heure figee a l'instant du reveil : la passerelle compare alors
+   l'heure reelle a un instantane vieux de toute la fenetre et conclut a une
+   derive qui n'existe pas. Vu le 23 decembre : +43 s, +81 s, +107 s, +140 s
+   de « derive » sur une sonde parfaitement a l'heure. En service la fenetre
+   dure 15 s, donc l'erreur serait plus discrete — et ferait redater des
+   releves a tort. */
+static uint32_t ticsMaintenant() {
+  return rtcTics + (millis() - debutMs) / 1000;
+}
+
 static void publierEtat(bool notifier) {
   uint8_t t[20];
   t[0] = VERSION_PROTOCOLE;
@@ -358,7 +385,7 @@ static void publierEtat(bool notifier) {
   t[5] = rtcIntervalle;
   ecrireU16(t + 6, (uint16_t)rtcDerniere);
   ecrireU16(t + 8, rtcAttente);
-  ecrireU32(t + 10, rtcTics);
+  ecrireU32(t + 10, ticsMaintenant());
   ecrireU32(t + 14, rtcUnixRef);
   ecrireU16(t + 18, (uint16_t)rtcOffset);
 
@@ -1269,7 +1296,7 @@ void setup() {
       break;
   }
 
-  uint32_t debutMs = millis();
+  debutMs = millis();
 
   /* Démarrage à froid : piles neuves ou remise à zéro complète. */
   if (rtcMagie != MAGIE) {

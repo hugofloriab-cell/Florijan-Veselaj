@@ -73,6 +73,7 @@
 #endif
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_log.h>
 #include <ArduinoOTA.h>
 
 /*  Réglages OTA, avec des valeurs de repli pour ne pas casser un config.h
@@ -299,6 +300,13 @@ static bool sondeDeclaree(const char* nom) {
 #define CHIEN_DE_GARDE_S 120
 
 static void armerChienDeGarde() {
+  /* Le coeur Arduino arme deja le chien de garde : init() refuse alors, et la
+     pile ESP-IDF l'ecrit en rouge juste avant la premiere ligne utile —
+     « TWDT already initialized ». Ce n'est pas une panne, c'est le chemin
+     normal ; mais une ligne rouge au demarrage fait chercher un probleme la
+     ou il n'y en a pas. On tait cette etiquette-la, le temps de la bascule. */
+  esp_log_level_set("task_wdt", ESP_LOG_NONE);
+
   esp_task_wdt_config_t reglage = {
     .timeout_ms     = CHIEN_DE_GARDE_S * 1000,
     .idle_core_mask = 0,
@@ -307,6 +315,8 @@ static void armerChienDeGarde() {
   if (esp_task_wdt_init(&reglage) == ESP_ERR_INVALID_STATE)
     esp_task_wdt_reconfigure(&reglage);
   esp_task_wdt_add(NULL);
+
+  esp_log_level_set("task_wdt", ESP_LOG_WARN);
 }
 
 static inline void caresser() {
