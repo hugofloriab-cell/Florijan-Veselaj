@@ -24,6 +24,8 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <driver/gpio.h>
 #include <Preferences.h>
 #if defined(CONFIG_IDF_TARGET_ESP32)
@@ -72,6 +74,35 @@
 #define DRAPEAU_REVEIL_MANUEL 0x20
 
 #define TEMPERATURE_INVALIDE ((int16_t)0x8000)
+
+/* ============ Chien de garde ============
+
+   Le 23 decembre 2026, une micro-coupure d'alimentation a laisse une sonde
+   figee pendant une heure et demie : LED allumee, aucune mesure, aucune
+   annonce, et rien dans le systeme pour s'en plaindre. Un appui sur EN l'a
+   fait repartir aussitot, ce qui prouve qu'elle etait bloquee, pas morte.
+
+   Chez un client, ca donne un trou silencieux dans le registre.
+
+   On ne sait pas encore ou exactement elle se bloque — vraisemblablement
+   pendant l'initialisation Bluetooth, sur une tension encore instable. C'est
+   justement l'interet d'un chien de garde : il rattrape le blocage sans
+   qu'on ait besoin d'en connaitre la cause. Si le programme ne donne plus
+   signe de vie pendant ce delai, la puce redemarre d'elle-meme.
+
+   La memoire RTC survit a ce redemarrage-la : les releves en attente ne sont
+   PAS perdus. Seule une coupure d'alimentation les efface.
+
+   Le delai doit couvrir la plus longue operation legitime entre deux
+   caresses. La fenetre radio en est une : elle dure jusqu'a deux minutes,
+   d'ou la caresse dans sa boucle d'attente. */
+#define CHIEN_DE_GARDE_S 30
+
+/* Les trois fonctions sont plus bas, apres les structures : l'IDE Arduino
+   insere ses prototypes avant la PREMIERE fonction du fichier, et une
+   fonction placee ici les ferait tomber avant « Releve », qui n'existerait
+   pas encore. C'est le meme piege que « 'SondeVue' does not name a type ». */
+
 
 /* Marqueur écrit en mémoire RTC. S'il est absent au démarrage, c'est que
    l'alimentation a été coupée : on repart d'un tampon vide. */
@@ -177,6 +208,32 @@ static void reglagesEnregistrer() {
 
 /* Le DS18B20 est alimenté par une broche : hors mesure il ne consomme rien,
    pas même son microampère de veille. */
+/* ============ Chien de garde : les fonctions ============ */
+
+static void armerChienDeGarde() {
+  esp_task_wdt_config_t reglage = {
+    .timeout_ms     = CHIEN_DE_GARDE_S * 1000,
+    .idle_core_mask = 0,          /* les taches de repos ne nous concernent pas */
+    .trigger_panic  = true,       /* redemarrer, pas seulement avertir         */
+  };
+
+  /* Le coeur Arduino arme parfois deja le chien de garde de son cote : dans
+     ce cas init() refuse, et c'est reconfigure() qui prend la main. */
+  if (esp_task_wdt_init(&reglage) == ESP_ERR_INVALID_STATE)
+    esp_task_wdt_reconfigure(&reglage);
+
+  esp_task_wdt_add(NULL);         /* la tache courante est celle qu'on surveille */
+}
+
+static inline void caresserChienDeGarde() {
+  esp_task_wdt_reset();
+}
+
+/* A appeler juste avant la veille profonde : la tache disparait avec elle. */
+static void relacherChienDeGarde() {
+  esp_task_wdt_delete(NULL);
+}
+
 static int16_t lireTemperature() {
 #if BROCHE_CAPTEUR_VCC >= 0
   pinMode(BROCHE_CAPTEUR_VCC, OUTPUT);
@@ -544,6 +601,7 @@ static void tenirFenetre(uint32_t dureeS) {
   finFenetreMs = millis() + dureeS * 1000UL;
 
   while ((int32_t)(millis() - finFenetreMs) < 0) {
+    caresserChienDeGarde();       /* la fenetre dure plus que le delai */
     if (deversementDemande) {
       deversementDemande = false;
       deverserHistorique(deversementDepuis);
@@ -1175,16 +1233,41 @@ static void dormir(uint32_t secondes) {
 #if TRACE
   Serial.flush();
 #endif
+  relacherChienDeGarde();
   esp_deep_sleep_start();   /* ne revient jamais : le réveil relance setup() */
 }
 
 /* ============ Programme ============ */
 
 void setup() {
+  /* En tout premier, avant la moindre initialisation : c'est precisement
+     pendant celles-ci que la sonde s'est deja figee. */
+  armerChienDeGarde();
+
 #if TRACE
   Serial.begin(115200);
   delay(80);
 #endif
+
+  /* Dire franchement pourquoi on demarre. Un redemarrage par chien de garde
+     n'est pas un detail : il signale un blocage qu'il faut aller comprendre,
+     meme si la sonde est repartie toute seule. */
+  switch (esp_reset_reason()) {
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_INT_WDT:
+      trace("REDEMARRAGE PAR CHIEN DE GARDE : la sonde etait bloquee");
+      trace("  (les releves en attente sont intacts)");
+      break;
+    case ESP_RST_BROWNOUT:
+      trace("REDEMARRAGE : tension insuffisante (alimentation ou pile)");
+      break;
+    case ESP_RST_PANIC:
+      trace("REDEMARRAGE : plantage du programme");
+      break;
+    default:
+      break;
+  }
 
   uint32_t debutMs = millis();
 
