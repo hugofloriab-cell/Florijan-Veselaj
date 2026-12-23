@@ -103,6 +103,25 @@
 "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n" \
 "-----END CERTIFICATE-----\n"
 
+/* ---------- Sondes de l'installation ---------- */
+
+/* Suffixes des sondes declarees, separes par des virgules : « C456,E193 »
+   pour HACCP-C456 et HACCP-E193. La passerelle ignore tout le reste sans
+   meme tenter la connexion.
+
+   Deux raisons. D'abord les cycles perdus : sans cette liste, chaque carte
+   d'essai alentour coute trois tentatives de connexion par cycle. Ensuite,
+   et surtout, la confiance : sans elle, n'importe qui peut poser une fausse
+   sonde a portee et injecter des temperatures dans un registre
+   reglementaire.
+
+   Une chaine vide accepte tout. C'est le reglage de l'etabli, jamais celui
+   d'un client : chez un client, la liste doit etre renseignee.
+
+   Une sonde oubliee ici sera invisible — la trace le dira franchement,
+   « sonde inconnue ignoree ». */
+#define SONDES_DECLAREES ""
+
 /* ---------- Mise au point ---------- */
 
 #define TRACE 1

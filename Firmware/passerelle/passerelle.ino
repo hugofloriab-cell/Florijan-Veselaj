@@ -235,6 +235,48 @@ static uint8_t sondesVues    = 0;   /* sondes HACCP reconnues au dernier tour,
                                        y compris celles qui n'ont rien à donner */
 static int     appareilsVus  = 0;   /* tout ce que la radio a entendu, HACCP ou non */
 
+/* ============ Sondes declarees ============
+
+   La passerelle accrochait jusqu'ici n'importe quel appareil annoncant le
+   bon service. Deux consequences, l'une agacante et l'autre grave :
+
+     - les cartes d'essai alentour lui faisaient perdre trois tentatives de
+       connexion par cycle, pour rien ;
+     - n'importe qui pouvait poser une fausse sonde a portee et injecter des
+       temperatures dans un registre reglementaire.
+
+   SONDES_DECLAREES liste les suffixes des sondes de l'installation, separes
+   par des virgules — « C456,E193 » pour HACCP-C456 et HACCP-E193. Tout le
+   reste est ignore sans meme tenter la connexion.
+
+   Une chaine vide accepte tout : c'est le reglage de l'etabli, jamais celui
+   d'un client. */
+
+static bool sondeDeclaree(const char* nom) {
+  static const char liste[] = SONDES_DECLAREES;
+
+  if (liste[0] == '\0') return true;      /* etabli : on accepte tout */
+  if (!nom || !*nom)     return false;
+
+  /* On ne compare que ce qui suit « HACCP- », pour que la liste reste
+     lisible dans config.h. Un nom qui ne commence pas ainsi n'est pas
+     des notres. */
+  if (strncmp(nom, "HACCP-", 6) != 0) return false;
+  const char* suffixe = nom + 6;
+  size_t n = strlen(suffixe);
+
+  for (const char* p = liste; *p; ) {
+    while (*p == ' ' || *p == ',') p++;   /* virgules et espaces en trop */
+    const char* debut = p;
+    while (*p && *p != ',') p++;
+    size_t len = p - debut;
+    while (len && debut[len - 1] == ' ') len--;   /* espace avant la virgule */
+
+    if (len == n && strncasecmp(debut, suffixe, n) == 0) return true;
+  }
+  return false;
+}
+
 static void retenirSondes(BLEScan* scan) {
   oublierSondes();
   sondesVues = 0;
@@ -279,6 +321,16 @@ static void retenirSondes(BLEScan* scan) {
     if (d[0] != 0xFF || d[1] != 0xFF) {
       if (ressemble) trace("  %s écarté : identifiant fabricant %02X%02X, FFFF attendu",
                            nomBrut.c_str(), d[1], d[0]);
+      continue;
+    }
+
+    /* Le filtre vient ici, et non plus haut : une sonde ecartee a ce stade
+       a deja passe les quatre criteres, donc c'est bien une sonde HACCP —
+       simplement pas une des notres. Le dire franchement evite de chercher
+       une panne la ou il n'y a qu'une declaration oubliee. */
+    if (!sondeDeclaree(nomBrut.c_str())) {
+      trace("  sonde inconnue ignoree : %s (absente de SONDES_DECLAREES)",
+            nomBrut.length() ? nomBrut.c_str() : "sans nom");
       continue;
     }
 
