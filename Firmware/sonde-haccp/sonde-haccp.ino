@@ -260,12 +260,25 @@ static const Releve *releveEnAttente(uint16_t index) {
   return &rtcTampon[(debut + index) % CAPACITE_TAMPON];
 }
 
+/*  La trame d'annonce est composée une fois, à l'ouverture de la fenêtre.
+ *  Acquitter change le nombre de relevés en attente : sans ce drapeau, la
+ *  sonde passerait le reste de sa fenêtre à annoncer un chiffre périmé, et
+ *  la passerelle se reconnecterait à chaque tour pour s'entendre répondre
+ *  « rien à prendre ». Sur pile, chaque connexion inutile coûte.
+ *
+ *  On ne recompose pas ici : acquitter() tourne dans le rappel d'une
+ *  écriture GATT, et appeler la pile BLE depuis ce contexte se paie cher.
+ *  On lève un drapeau, et tenirFenetre() s'en charge entre deux tours.
+ */
+static volatile bool annonceARefaire = false;
+
 static void acquitter(uint16_t jusqua) {
   uint16_t n = jusqua + 1;
   if (n > rtcAttente) n = rtcAttente;
   rtcAttente -= n;
   if (rtcAttente == 0) rtcDrapeaux &= ~DRAPEAU_TAMPON_PLEIN;
   trace("acquitte %u, reste %u", n, rtcAttente);
+  annonceARefaire = true;
 }
 
 /* ============ Trames BLE ============ */
@@ -455,6 +468,31 @@ static void nomSonde(char *sortie, size_t taille) {
 /* Le paquet d'annonce ne fait que 31 octets : l'UUID 128 bits en occupe déjà
    18. Le nom et les données constructeur passent donc dans la réponse au
    scan, que Chrome fusionne avec l'annonce. */
+/*  Récrire la réponse au scan, et elle seule.
+ *
+ *  Température, pile, relevés en attente et drapeaux voyagent là : la
+ *  passerelle les lit sans se connecter. Appelée à l'ouverture de la
+ *  fenêtre, puis chaque fois qu'un acquittement change le compte.
+ */
+static void majAnnonce() {
+  char nom[16];
+  nomSonde(nom, sizeof(nom));
+
+  uint8_t brut[9];
+  ecrireU16(brut, 0xFFFF);                         /* identifiant d'usage privé */
+  brut[2] = VERSION_PROTOCOLE;
+  ecrireU16(brut + 3, (uint16_t)rtcDerniere);
+  brut[5] = rtcPile;
+  ecrireU16(brut + 6, rtcAttente);
+  brut[8] = rtcDrapeaux;
+
+  BLEAdvertisementData reponse;
+  reponse.setName(nom);
+  reponse.setManufacturerData(String((char *)brut, sizeof(brut)));
+
+  BLEDevice::getAdvertising()->setScanResponseData(reponse);
+}
+
 static void demarrerAnnonce() {
   char nom[16];
   nomSonde(nom, sizeof(nom));
@@ -489,23 +527,9 @@ static void demarrerAnnonce() {
   annonce.setFlags(0x06);                          /* découvrable, BLE seul */
   annonce.setCompleteServices(BLEUUID(UUID_SERVICE));
 
-  /* Données constructeur : la température est lisible dans le résultat de
-     scan, sans même se connecter. */
-  uint8_t brut[9];
-  ecrireU16(brut, 0xFFFF);                         /* identifiant d'usage privé */
-  brut[2] = VERSION_PROTOCOLE;
-  ecrireU16(brut + 3, (uint16_t)rtcDerniere);
-  brut[5] = rtcPile;
-  ecrireU16(brut + 6, rtcAttente);
-  brut[8] = rtcDrapeaux;
-
-  BLEAdvertisementData reponse;
-  reponse.setName(nom);
-  reponse.setManufacturerData(String((char *)brut, sizeof(brut)));
-
   BLEAdvertising *pub = BLEDevice::getAdvertising();
   pub->setAdvertisementData(annonce);
-  pub->setScanResponseData(reponse);
+  majAnnonce();
   pub->setScanResponse(true);
   /* 200 ms : compromis entre la vitesse à laquelle Chrome trouve la sonde et
      le courant moyen pendant la fenêtre. */
@@ -523,6 +547,11 @@ static void tenirFenetre(uint32_t dureeS) {
     if (deversementDemande) {
       deversementDemande = false;
       deverserHistorique(deversementDepuis);
+    }
+    if (annonceARefaire) {
+      annonceARefaire = false;
+      majAnnonce();                 /* le compte annoncé suit l'acquittement */
+      trace("annonce mise à jour : %u en attente", (unsigned)rtcAttente);
     }
     delay(20);
   }
