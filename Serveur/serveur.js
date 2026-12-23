@@ -407,6 +407,11 @@ const traiter = async (requete, reponse) => {
     return repondre(reponse, 200, { releves: lignes });
   }
 
+  // ── Les sondes qui se taisent
+  if (requete.method === "GET" && url.pathname === "/v1/alertes") {
+    return repondre(reponse, 200, { silencieuses: sondesMuettes(site) });
+  }
+
   // ── L'état courant de chaque sonde
   if (requete.method === "GET" && url.pathname === "/v1/sondes") {
     const lignes = base
@@ -418,6 +423,105 @@ const traiter = async (requete, reponse) => {
 
   repondre(reponse, 404, { erreur: "route inconnue" });
 };
+
+/* ============ Le silence d'une sonde ============
+ *
+ *  Le 23 décembre, une sonde est restée figée une heure et demie, puis sept
+ *  minutes de plus l'après-midi : alimentée, LED allumée, et muette. Rien
+ *  dans le système ne s'en est plaint. Chez un client, ça donne un trou
+ *  silencieux dans le registre — pas une alerte, pas un voyant rouge : un
+ *  blanc, que le restaurateur découvre le jour du contrôle.
+ *
+ *  Un chien de garde dans la sonde ne suffit pas : ce jour-là le blocage
+ *  s'est produit avant même que son programme démarre, hors de portée de
+ *  tout logiciel embarqué. Le serveur, lui, voit tout : il sait quand une
+ *  sonde a parlé pour la dernière fois, quelle qu'en soit la cause.
+ *
+ *  C'est donc ici, et seulement ici, que la protection est complète.
+ *
+ *  Ce code DÉTECTE. Il ne prévient personne : porter l'alerte jusqu'au chef
+ *  est le travail de l'application, qui lit /v1/alertes. La séparation est
+ *  volontaire — un registre réglementaire ne doit pas dépendre d'un envoi
+ *  de notification pour savoir qu'il a un trou.
+ */
+
+/* Cadence attendue, en minutes. 30 = celle de la fiche. Au banc, la sonde
+   mesure toutes les minutes : lancer avec CADENCE_MIN=1. */
+const CADENCE_MIN = Number(process.env.CADENCE_MIN ?? 30);
+
+/*  Deux fois la cadence, et pas une : un seul relevé manqué peut n'être
+ *  qu'un tour de passerelle perdu, ce qui est normal et se rattrape. Deux
+ *  d'affilée, non. */
+const SILENCE_FACTEUR = Number(process.env.SILENCE_FACTEUR ?? 2);
+
+const SILENCE_MS = CADENCE_MIN * SILENCE_FACTEUR * 60_000;
+
+function sondesMuettes(site) {
+  const lignes = base
+    .prepare(`SELECT sonde, vue_a, pile, passerelle FROM sonde WHERE site = ?`)
+    .all(site);
+
+  const maintenant = Date.now();
+  const muettes = [];
+
+  for (const l of lignes) {
+    const silence = maintenant - Date.parse(l.vue_a);
+    if (silence < SILENCE_MS) continue;
+
+    muettes.push({
+      sonde:       l.sonde,
+      vue_a:       l.vue_a,
+      silence_min: Math.floor(silence / 60_000),
+      seuil_min:   CADENCE_MIN * SILENCE_FACTEUR,
+      pile:        l.pile,
+      passerelle:  l.passerelle,
+    });
+  }
+
+  return muettes;
+}
+
+/*  La surveillance tourne même si personne n'interroge /v1/alertes : sans
+ *  cela, une sonde muette le resterait jusqu'à ce qu'on pense à regarder,
+ *  ce qui est exactement le défaut qu'on corrige.
+ *
+ *  On ne prévient qu'une fois par épisode, et on annonce aussi le retour :
+ *  un journal qui répète la même alarme toutes les minutes finit par ne
+ *  plus être lu.
+ */
+const dejaSignalees = new Set();
+
+function surveiller() {
+  for (const site of JETONS.values()) {
+    const muettes = sondesMuettes(site);
+    const nomsMuets = new Set(muettes.map((m) => m.sonde));
+
+    for (const m of muettes) {
+      const cle = `${site}/${m.sonde}`;
+      if (dejaSignalees.has(cle)) continue;
+      dejaSignalees.add(cle);
+
+      const t = new Date().toLocaleTimeString("fr-FR");
+      console.log(`\n[${t}] ⚠  SILENCE — ${site} / ${m.sonde}`);
+      console.log(`  rien depuis ${m.silence_min} min (seuil ${m.seuil_min} min)`);
+      console.log(`  dernière fois vue : ${m.vue_a}`);
+      console.log(`  le registre a un trou tant que ça dure\n`);
+    }
+
+    for (const cle of dejaSignalees) {
+      if (!cle.startsWith(`${site}/`)) continue;
+      const nom = cle.slice(site.length + 1);
+      if (nomsMuets.has(nom)) continue;
+
+      dejaSignalees.delete(cle);
+      const t = new Date().toLocaleTimeString("fr-FR");
+      console.log(`[${t}] ✓  ${site} / ${nom} a repris la parole`);
+    }
+  }
+}
+
+const veille = setInterval(surveiller, 60_000);
+veille.unref();   /* ne retient pas le processus à l'arrêt */
 
 /*  HTTPS dès qu'un certificat est là, HTTP sinon — et il a fallu l'avouer
  *  plus haut pour en arriver ici. */
@@ -433,6 +537,7 @@ serveur.listen(PORT, () => {
                    : "EN CLAIR — établi seulement, jamais chez un client");
   console.log(`relais HACCP Pocket — port ${PORT}, base ${FICHIER}`);
   console.log(`${JETONS.size} site(s) : ${[...JETONS.values()].join(", ")}`);
+  console.log(`alerte de silence : au-delà de ${CADENCE_MIN * SILENCE_FACTEUR} min sans relevé`);
 });
 
 /*  Fermeture propre : SQLite en WAL doit poser son point de contrôle,
