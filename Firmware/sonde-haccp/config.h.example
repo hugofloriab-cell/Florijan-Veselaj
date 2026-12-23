@@ -1,0 +1,157 @@
+/* config.h.example — modèle de réglages d'une sonde.
+ *
+ * Copiez-le en `config.h` dans le même dossier, puis adaptez-le. Une sonde
+ * = une copie, avec son emplacement et son offset d'étalonnage.
+ *
+ * `config.h` n'est JAMAIS versionné : il peut contenir une clé de réseau.
+ * Ce modèle-ci ne contient aucun secret, et ne doit jamais en contenir.
+ */
+#pragma once
+
+/* ---------- Identité ---------- */
+
+/* Libellé d'emplacement, 16 caractères maximum, repris tel quel dans la
+   fiche. Exemples : "Chambre froide", "Congel coffre", "Banque froide". */
+#define EMPLACEMENT "Chambre froide"
+
+/* ---------- Cadence ---------- */
+
+/* Intervalle entre deux mesures, en minutes. 30 = exigence de la fiche.
+   Modifiable à distance par la commande 0x04. */
+#define INTERVALLE_MINUTES 30
+
+/* Durée de la fenêtre d'annonce à chaque mesure, en secondes. C'est le poste
+   de consommation dominant : 15 s coûte environ 2,4 mAh/jour, 30 s le double.
+   En dessous de 10 s, la passerelle a du mal à accrocher la sonde. */
+#define FENETRE_ANNONCE_S 15
+
+/* Fenêtre ouverte par l'aimant ou le bouton, en secondes. */
+#define FENETRE_MANUELLE_S 120
+
+/* N'ouvrir une fenêtre radio qu'un réveil sur N. Mesurer ne coûte presque
+   rien, émettre coûte tout : ce réglage garde un relevé toutes les 30 minutes
+   — ce qu'exige la fiche — en ne parlant que quelques fois par jour.
+
+     1  → une fenêtre à chaque mesure (48/jour)   ~3,8 mAh/jour
+     6  → une fenêtre toutes les 3 h (8/jour)     ~2,0 mAh/jour
+    12  → une fenêtre toutes les 6 h (4/jour)     ~1,8 mAh/jour
+
+   L'aimant ouvre toujours une fenêtre, et une température hors seuils aussi. */
+#define ANNONCE_UN_CYCLE_SUR 6
+
+/* Puissance d'émission Bluetooth. C'est le pic de courant — plus de 100 mA par
+   bouffée — qui fait décrocher une alimentation juste : la carte redémarre
+   alors en boucle, avec un POWERON_RESET dans la trace. Descendez d'un cran.
+
+     ESP_PWR_LVL_P9   +9 dBm   portée maximale, pic le plus fort
+     ESP_PWR_LVL_N0    0 dBm   bon compromis, portée ~10 m
+     ESP_PWR_LVL_N9   -9 dBm   alimentation fragile, portée ~3 m        */
+#define PUISSANCE_BLE ESP_PWR_LVL_N0
+
+/* ---------- Seuils HACCP ---------- */
+
+/* Bornes de conformité, en centièmes de degré.
+   Enceinte positive :  +100 à  +400   (+1 à +4 °C)
+   Congélateur       : -2300 à -1800  (-23 à -18 °C) */
+#define SEUIL_MIN_CENTI 100
+#define SEUIL_MAX_CENTI 400
+
+/* ---------- Étalonnage ---------- */
+
+/* Correction ajoutée à chaque mesure, en centièmes de degré. Se détermine
+   dans un bain d'eau glacée : si la sonde affiche +0,4 °C là où la référence
+   donne 0,0 °C, mettre -40. Réglable à distance par la commande 0x05. */
+#define OFFSET_ETALONNAGE_CENTI 0
+
+/* ---------- Pile ---------- */
+
+/* A — 3 piles AA lithium (Energizer L91), le montage de la nomenclature. */
+#define PILE_PLEINE_MV 4900
+#define PILE_VIDE_MV   3450
+
+/* B — accu lithium 1S (18650, LiPo) avec module TP4056 : 4200 / 3400.
+       Décommentez ces deux lignes et commentez les deux précédentes. */
+
+#define PILE_FAIBLE_PCT 20
+#define PONT_RAPPORT 2.0f
+
+/* ---------- Réseau : éteint ---------- */
+
+/* La sonde ne parle qu'en Bluetooth. La passerelle fait le Wi-Fi, elle est
+   au secteur. Une radio Wi-Fi consomme dix à vingt fois plus qu'une annonce
+   BLE : une sonde censée tenir deux ans n'en allume jamais.
+
+   Ces deux options datent d'avant la passerelle. Laissez-les à 0. */
+#define ALERTE_WIFI  0
+#define PORTAIL_WIFI 0
+
+#define PORTAIL_AP      0
+#define PORTAIL_STATION 1
+
+/* ---------- Carte et brochage ---------- */
+
+/* Le programme s'adapte à la puce choisie dans l'IDE : ESP32-C3 (cible de la
+   nomenclature, veille 5 à 44 µA, deux ans d'autonomie) ou ESP32 DevKit
+   (parfaite sur l'établi, mais sa veille se compte en milliampères). */
+
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  #define BROCHE_ILS         4   /* D2  — ILS/bouton vers la masse          */
+  #define BROCHE_PILE        3   /* D1  — milieu du pont diviseur (ADC1)    */
+  #define BROCHE_PONT       10   /* D10 — grille du MOSFET                  */
+  #define BROCHE_1WIRE       5   /* D3  — données DS18B20                   */
+  #define BROCHE_CAPTEUR_VCC 21  /* D6  — alimentation commutée du capteur  */
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+  #define BROCHE_ILS        33   /* broche RTC : sait réveiller la puce     */
+  #define BROCHE_PILE       34   /* ADC1_CH6, entrée seule                  */
+  #define BROCHE_PONT       25
+  #define BROCHE_1WIRE       4   /* D4  — données DS18B20 (fil jaune)       */
+  #define BROCHE_CAPTEUR_VCC -1  /* fil rouge sur 3V3 : rien à commuter     */
+#else
+  #error "Puce non gérée. Choisissez une carte ESP32 ou ESP32-C3 dans l'IDE."
+#endif
+
+/* Mettre à 0 tant que l'ILS n'est pas câblé : une broche de réveil laissée
+   en l'air déclenche des réveils parasites qui vident les piles. */
+#define REVEIL_MANUEL_ACTIF 1
+
+/* ---------- Mémoire ---------- */
+
+/* Relevés gardés en mémoire RTC. 512 × 8 octets = 4 Ko, soit 10,6 jours de
+   réserve à 30 minutes d'intervalle.
+
+   ATTENTION : la mémoire RTC survit à la veille profonde, PAS à une coupure
+   d'alimentation. Débrancher la sonde efface son tampon. */
+#define CAPACITE_TAMPON 512
+
+/* ---------- Mise au point ---------- */
+
+/* 1 = trace sur le port série (115200 bauds). À 0 en service. */
+#define TRACE 0
+
+/* ---------- Banc d'essai ---------- */
+
+/* 1 pour la mise au point : mesure toutes les minutes, radio 60 s par cycle,
+   trace active, réveil par aimant coupé, une fenêtre à chaque cycle, et pile
+   annoncée pleine puisque le pont diviseur n'est pas câblé.
+
+   À REMETTRE À 0 AVANT MISE EN SERVICE : laissé à 1, il ramène l'autonomie
+   de deux ans à quelques semaines. */
+#define MODE_BANC 0
+
+#if MODE_BANC
+  #undef  INTERVALLE_MINUTES
+  #define INTERVALLE_MINUTES 1
+  #undef  FENETRE_ANNONCE_S
+  #define FENETRE_ANNONCE_S 60
+  #undef  REVEIL_MANUEL_ACTIF
+  #define REVEIL_MANUEL_ACTIF 0
+  #undef  ANNONCE_UN_CYCLE_SUR
+  #define ANNONCE_UN_CYCLE_SUR 1
+  #undef  PUISSANCE_BLE
+  #define PUISSANCE_BLE ESP_PWR_LVL_N9
+  #undef  TRACE
+  #define TRACE 1
+  #define PILE_SIMULEE 1
+#else
+  #define PILE_SIMULEE 0
+#endif
