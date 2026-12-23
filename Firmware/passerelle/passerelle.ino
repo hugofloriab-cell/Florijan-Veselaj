@@ -72,6 +72,7 @@
                 "VERIFIER_CERTIFICAT exige une adresse https:// dans SERVEUR_URL");
 #endif
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <ArduinoOTA.h>
 
 /*  Réglages OTA, avec des valeurs de repli pour ne pas casser un config.h
@@ -275,6 +276,41 @@ static bool sondeDeclaree(const char* nom) {
     if (len == n && strncasecmp(debut, suffixe, n) == 0) return true;
   }
   return false;
+}
+
+/* ============ Chien de garde ============
+
+   La passerelle est morte dans la nuit du 22 au 23 decembre, sans aucune
+   explication : plus un relevé après une heure et quart, plus de reponse au
+   ping, et au matin plus rien dans le journal. Branchee au secteur, elle
+   n'est pas censee s'arreter.
+
+   Le demarrage sait deja dire « chien de garde » — il ne manquait que le
+   chien. Si la boucle principale ne donne plus signe de vie pendant ce
+   delai, la puce redemarre d'elle-meme, se reconnecte et reprend son
+   travail. Les releves, eux, attendent dans la sonde : rien n'est perdu, le
+   tour suivant les prendra.
+
+   Le delai doit couvrir la plus longue operation legitime d'un tour :
+   balayage, connexion Wi-Fi, envoi HTTP, et surtout un transfert OTA, qui
+   dure deux bonnes minutes. Toutes les attentes longues caressent le chien,
+   celle de l'OTA comprise — c'est ce qui permet un delai aussi court que
+   deux minutes sans jamais couper une mise a jour en cours. */
+#define CHIEN_DE_GARDE_S 120
+
+static void armerChienDeGarde() {
+  esp_task_wdt_config_t reglage = {
+    .timeout_ms     = CHIEN_DE_GARDE_S * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic  = true,
+  };
+  if (esp_task_wdt_init(&reglage) == ESP_ERR_INVALID_STATE)
+    esp_task_wdt_reconfigure(&reglage);
+  esp_task_wdt_add(NULL);
+}
+
+static inline void caresser() {
+  esp_task_wdt_reset();
 }
 
 static void retenirSondes(BLEScan* scan) {
@@ -760,7 +796,10 @@ static void traiter(const SondeVue& vue) {
   cCommande->writeValue(ordre, sizeof(ordre), true);
 
   uint32_t limite = millis() + 15000;
-  while (!deversementFini && millis() < limite && clientBLE->isConnected()) delay(20);
+  while (!deversementFini && millis() < limite && clientBLE->isConnected()) {
+    caresser();
+    delay(20);
+  }
 
   if (nbRecus == 0) {
     trace("  rien reçu");
@@ -969,7 +1008,7 @@ static void assurerWifi() {
    *  Le remède est de la patience : huit secondes avant d'intervenir.
    */
   uint32_t patience = millis() + 8000;
-  while (WiFi.status() != WL_CONNECTED && millis() < patience) delay(250);
+  while (WiFi.status() != WL_CONNECTED && millis() < patience) { caresser(); delay(250); }
   if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
 
   /*  Statut 0 : une association est DÉJÀ en cours.
@@ -982,7 +1021,7 @@ static void assurerWifi() {
    */
   if (WiFi.status() == WL_IDLE_STATUS) {
     uint32_t fin = millis() + 12000;
-    while (WiFi.status() == WL_IDLE_STATUS && millis() < fin) delay(250);
+    while (WiFi.status() == WL_IDLE_STATUS && millis() < fin) { caresser(); delay(250); }
     if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
   }
 
@@ -1006,7 +1045,7 @@ static void assurerWifi() {
    *  quitte l'état « en cours » avant de repartir. */
   WiFi.disconnect(false, false);
   uint32_t finCoupure = millis() + 2000;
-  while (WiFi.status() == WL_IDLE_STATUS && millis() < finCoupure) delay(100);
+  while (WiFi.status() == WL_IDLE_STATUS && millis() < finCoupure) { caresser(); delay(100); }
   delay(300);
 
   trace("Wi-Fi : connexion à %s", WIFI_SSID);
@@ -1028,7 +1067,7 @@ static void assurerWifi() {
   else                 WiFi.begin(WIFI_SSID, WIFI_MDP);
 
   uint32_t limite = millis() + 20000;
-  while (WiFi.status() != WL_CONNECTED && millis() < limite) delay(250);
+  while (WiFi.status() != WL_CONNECTED && millis() < limite) { caresser(); delay(250); }
 
   if (WiFi.status() == WL_CONNECTED) { annoncerWifi(); return; }
 
@@ -1160,7 +1199,7 @@ static void assurerHeure() {
                "fr.pool.ntp.org", "pool.ntp.org", "time.google.com");
 
   uint32_t fin = millis() + 8000;
-  while (!heureConnue() && millis() < fin) delay(250);
+  while (!heureConnue() && millis() < fin) { caresser(); delay(250); }
   if (heureConnue()) { tracerHeure("NTP"); return; }
 
   /* 2. L'en-tête Date du serveur. */
@@ -1269,6 +1308,7 @@ static void fenetreOTA(uint32_t duree) {
    *  Le temps imparti borne l'ATTENTE, pas le transfert.
    */
   while (millis() < fin || otaEnCours) {
+    caresser();        /* un transfert de 1,8 Mo dure plus que le delai */
     ArduinoOTA.handle();
     delay(5);
   }
@@ -1281,6 +1321,8 @@ void setup() {
   Serial.begin(115200);
   delay(200);
 #endif
+  armerChienDeGarde();
+
   trace("\npasserelle %s", NOM_PASSERELLE);
 
   /*  Pourquoi la carte vient de démarrer.
@@ -1327,6 +1369,7 @@ void setup() {
 }
 
 void loop() {
+  caresser();          /* un tour complet s'est bien deroule */
   assurerWifi();
   assurerHeure();
   preparerOTA();
