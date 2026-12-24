@@ -77,6 +77,43 @@
    l'alimentation a été coupée : on repart d'un tampon vide. */
 #define MAGIE 0x48414331UL  /* "HAC1" */
 
+/*  À 1 : le tampon est recopié en mémoire flash à chaque relevé, et relu
+ *  au démarrage à froid.
+ *
+ *  POURQUOI. La mémoire RTC survit à la veille profonde et à un
+ *  redémarrage, mais pas à une coupure d'alimentation. Le 23 décembre, une
+ *  journée d'essais a laissé un trou de trois heures dans le registre :
+ *  211 relevés au lieu de 800, effacés à chaque débranchement. Chez un
+ *  restaurateur, une coupure de courant de dix minutes ferait la même
+ *  chose, et le trou serait impossible à reconstituer.
+ *
+ *  CE QUE ÇA COÛTE. Quatre petites écritures par mesure. L'énergie est
+ *  négligeable — quelques millisecondes contre quinze secondes de radio.
+ *  L'usure, elle, est réelle mais lointaine : la partition NVS se recycle
+ *  par pages, et à une mesure toutes les trente minutes il faudrait des
+ *  siècles pour atteindre les 100 000 cycles garantis.
+ *
+ *  À 0, la sonde retrouve son comportement d'avant : tampon volatil. */
+#define PERSISTER_TAMPON 1
+
+/*  Combien de relevés au maximum sont recopiés en flash.
+ *
+ *  La partition NVS de ce schéma de partitions fait 20 Ko, soit environ
+ *  500 emplacements, et un relevé en occupe deux. Le tampon en mémoire RTC,
+ *  lui, en tient 512 : les y recopier tous demanderait plus de mille
+ *  emplacements. L'écriture échouerait, et elle emporterait au passage les
+ *  réglages d'étalonnage, qui vivent dans la même partition — une sonde qui
+ *  perd sa correction continue d'enregistrer, mais faux.
+ *
+ *  96 relevés, c'est deux jours à une mesure toutes les trente minutes.
+ *  Au-delà, les plus anciens ne sont plus protégés d'une coupure : le
+ *  tampon en mémoire RTC les garde, la flash non. La sonde le dit plutôt
+ *  que de le taire.
+ *
+ *  Pour en protéger davantage, il faut une table de partitions sur mesure
+ *  avec une NVS plus grande. C'est faisable, ce n'est pas fait. */
+#define PERSISTER_MAX 96
+
 /* ============ Persistance en mémoire RTC ============ */
 
 /* Conservée pendant la veille profonde, perdue si les piles sont retirées.
@@ -173,6 +210,171 @@ static void reglagesEnregistrer() {
   trace("reglages ecrits en flash");
 }
 
+/* ============ Le tampon en flash ============ */
+
+/*  On n'écrit JAMAIS le tampon entier : ce serait 2,3 Ko réécrits à chaque
+ *  mesure, et la partition NVS n'y survivrait pas longtemps. On n'écrit que
+ *  la case qui vient de changer, plus les quatre compteurs. NVS marque
+ *  l'ancienne valeur périmée et recycle ses pages tout seul.
+ *
+ *  Chaque relevé emporte aussi son heure absolue. C'est quatre octets de
+ *  plus, et c'est ce qui rend la reprise honnête : sans elle, un relevé
+ *  relu ne sait pas QUAND il a été pris, seulement combien de secondes
+ *  après un démarrage dont on a perdu la trace. */
+
+#if PERSISTER_TAMPON
+
+typedef struct {
+  uint32_t tics;
+  int16_t  centi;
+  uint8_t  pile;
+  uint8_t  drapeaux;
+  uint32_t absolu;    /* heure unix de la mesure, 0 si l'horloge était inconnue */
+} ReleveFlash;
+
+/*  L'heure absolue des relevés en attente, le temps que la passerelle
+ *  revienne régler l'horloge. En mémoire RTC comme le reste : elle ne sert
+ *  qu'entre la relecture et le recalage. */
+RTC_DATA_ATTR static uint32_t rtcAbsolu[CAPACITE_TAMPON];
+
+static void tamponEnregistrer(uint16_t place) {
+  Preferences p;
+  if (!p.begin("tampon", false)) { trace("tampon : flash indisponible"); return; }
+
+  ReleveFlash r;
+  r.tics     = rtcTampon[place].tics;
+  r.centi    = rtcTampon[place].centi;
+  r.pile     = rtcTampon[place].pile;
+  r.drapeaux = rtcTampon[place].drapeaux;
+  r.absolu   = rtcAbsolu[place];
+
+  char cle[8];
+  snprintf(cle, sizeof(cle), "r%u", (unsigned)place);
+  if (!p.putBytes(cle, &r, sizeof(r)))
+    trace("tampon : ecriture flash refusee (NVS pleine ?)");
+
+  /*  On en oublie une à l'autre bout, pour que la flash ne contienne
+   *  jamais plus de PERSISTER_MAX relevés. Sans ça, la partition se
+   *  remplit en silence et c'est l'étalonnage qui trinque. */
+  uint16_t aOublier = (place + CAPACITE_TAMPON - PERSISTER_MAX) % CAPACITE_TAMPON;
+  snprintf(cle, sizeof(cle), "r%u", (unsigned)aOublier);
+  p.remove(cle);
+
+  p.putUShort("tete", rtcTete);
+  p.putUShort("att",  rtcAttente);
+  p.putUInt  ("tics", rtcTics);
+  p.putUInt  ("ref",  rtcUnixRef);
+  p.end();
+}
+
+/*  Après un acquittement, seuls les compteurs bougent : les cases
+ *  acquittées ne sont pas effacées, elles sortent de la fenêtre d'attente.
+ *  Une écriture suffit donc, et c'est tant mieux — un acquittement de
+ *  soixante relevés n'en coûte pas soixante. */
+static void tamponEnregistrerIndex() {
+  Preferences p;
+  if (!p.begin("tampon", false)) return;
+  p.putUShort("tete", rtcTete);
+  p.putUShort("att",  rtcAttente);
+  p.putUInt  ("tics", rtcTics);
+  p.putUInt  ("ref",  rtcUnixRef);
+  p.end();
+}
+
+/*  Relecture au démarrage à froid. Rend le nombre de relevés retrouvés. */
+static uint16_t tamponRelire() {
+  Preferences p;
+  if (!p.begin("tampon", true)) return 0;
+
+  uint16_t tete = p.getUShort("tete", 0xFFFF);
+  uint16_t att  = p.getUShort("att",  0xFFFF);
+
+  /*  Des valeurs incohérentes valent mieux refusées que devinées : un
+   *  index faux ferait lire des cases au hasard, et un relevé inventé dans
+   *  un registre sanitaire est pire qu'un relevé manquant. */
+  if (tete >= CAPACITE_TAMPON || att > CAPACITE_TAMPON) { p.end(); return 0; }
+
+  /*  On remonte depuis le plus récent. Au premier manquant on s'arrête :
+   *  ce qui est derrière n'a pas été protégé, et compter dessus ferait
+   *  déverser des cases jamais écrites — c'est-à-dire des relevés
+   *  inventés. Mieux vaut annoncer moins et dire vrai. */
+  uint16_t trouves = 0;
+
+  for (uint16_t i = 0; i < att; i++) {
+    uint16_t place = (tete + CAPACITE_TAMPON - 1 - i) % CAPACITE_TAMPON;
+
+    ReleveFlash r;
+    char cle[8];
+    snprintf(cle, sizeof(cle), "r%u", (unsigned)place);
+    if (p.getBytes(cle, &r, sizeof(r)) != sizeof(r)) break;
+
+    rtcTampon[place].tics     = r.tics;
+    rtcTampon[place].centi    = r.centi;
+    rtcTampon[place].pile     = r.pile;
+    rtcTampon[place].drapeaux = r.drapeaux;
+    rtcAbsolu[place]          = r.absolu;
+    trouves++;
+  }
+
+  rtcTete    = tete;
+  rtcAttente = trouves;
+  rtcTics    = p.getUInt("tics", 0);
+  rtcUnixRef = p.getUInt("ref",  0);
+  p.end();
+
+  /*  Des relevés étaient en attente mais hors de la fenêtre protégée :
+   *  la fiche doit montrer un trou, pas une série continue. */
+  if (trouves < att) rtcDrapeaux |= DRAPEAU_TAMPON_PLEIN;
+
+  return trouves;
+}
+
+/*  Recaler les relevés relus sur une nouvelle heure de référence.
+ *
+ *  Le piège, et c'est lui qui m'a fait écrire les quatre octets d'heure
+ *  absolue : la passerelle ne donne pas l'heure d'un relevé, elle donne
+ *  l'instant du tic zéro. Après une coupure, la sonde reprend ses tics là
+ *  où elle les avait laissés, mais le monde, lui, a avancé. Si on garde
+ *  les tics tels quels avec une référence neuve, tous les relevés gardés
+ *  se retrouvent décalés de la durée exacte de la panne — c'est-à-dire
+ *  datés faux, ce qui est pire qu'un trou.
+ *
+ *  On reconvertit donc chaque relevé depuis son heure absolue. */
+static void recalerTampon(uint32_t referenceNeuve) {
+  if (referenceNeuve == 0) return;
+
+  uint16_t recales = 0, perdus = 0;
+
+  for (uint16_t i = 0; i < rtcAttente; i++) {
+    uint16_t debut = (rtcTete + CAPACITE_TAMPON - rtcAttente) % CAPACITE_TAMPON;
+    uint16_t place = (debut + i) % CAPACITE_TAMPON;
+
+    if (rtcAbsolu[place] == 0) continue;      /* jamais daté : rien à recaler */
+
+    if (rtcAbsolu[place] < referenceNeuve) {
+      /*  Le relevé est antérieur au tic zéro qu'on vient de poser : il n'est
+       *  pas représentable dans la trame. On le laisse à zéro plutôt que de
+       *  le dater au hasard, et on le dit. */
+      rtcTampon[place].tics = 0;
+      perdus++;
+      continue;
+    }
+    rtcTampon[place].tics = rtcAbsolu[place] - referenceNeuve;
+    recales++;
+  }
+
+  if (recales || perdus)
+    trace("tampon recale : %u releve(s) redates, %u hors d'atteinte",
+          (unsigned)recales, (unsigned)perdus);
+}
+
+#else
+  #define tamponEnregistrer(place)      do {} while (0)
+  #define tamponEnregistrerIndex()      do {} while (0)
+  #define tamponRelire()                0
+  #define recalerTampon(r)              do {} while (0)
+#endif
+
 /* ============ Mesures ============ */
 
 /* Le DS18B20 est alimenté par une broche : hors mesure il ne consomme rien,
@@ -239,10 +441,20 @@ static uint8_t pourcentagePile(uint16_t mv) {
 /* ============ Tampon circulaire ============ */
 
 static void rangerReleve(int16_t centi, uint8_t pile, uint8_t drapeaux) {
-  rtcTampon[rtcTete].tics     = rtcTics;
-  rtcTampon[rtcTete].centi    = centi;
-  rtcTampon[rtcTete].pile     = pile;
-  rtcTampon[rtcTete].drapeaux = drapeaux;
+  uint16_t place = rtcTete;
+
+  rtcTampon[place].tics     = rtcTics;
+  rtcTampon[place].centi    = centi;
+  rtcTampon[place].pile     = pile;
+  rtcTampon[place].drapeaux = drapeaux;
+
+#if PERSISTER_TAMPON
+  /*  L'heure absolue n'est connue que si la passerelle est déjà passée
+   *  régler l'horloge. Sinon on laisse zéro : un relevé sans date vaut
+   *  mieux qu'un relevé mal daté. */
+  rtcAbsolu[place] = (rtcUnixRef != 0) ? (rtcUnixRef + rtcTics) : 0;
+#endif
+
   rtcTete = (rtcTete + 1) % CAPACITE_TAMPON;
 
   if (rtcAttente < CAPACITE_TAMPON) {
@@ -252,6 +464,8 @@ static void rangerReleve(int16_t centi, uint8_t pile, uint8_t drapeaux) {
        vient d'être écrasé. On le signale, la fiche affichera un trou. */
     rtcDrapeaux |= DRAPEAU_TAMPON_PLEIN;
   }
+
+  tamponEnregistrer(place);
 }
 
 /* Les relevés en attente, du plus ancien au plus récent. */
@@ -265,6 +479,7 @@ static void acquitter(uint16_t jusqua) {
   if (n > rtcAttente) n = rtcAttente;
   rtcAttente -= n;
   if (rtcAttente == 0) rtcDrapeaux &= ~DRAPEAU_TAMPON_PLEIN;
+  tamponEnregistrerIndex();
   trace("acquitte %u, reste %u", n, rtcAttente);
 }
 
@@ -389,8 +604,17 @@ class RappelsCommande : public BLECharacteristicCallbacks {
     switch (d[0]) {
       case 0x01:                                   /* régler l'horloge */
         if (n >= 5) {
-          rtcUnixRef   = lireU32(d + 1);
+          uint32_t neuve = lireU32(d + 1);
+
+          /*  Si des relevés attendent et que la référence change, il faut
+           *  les redater AVANT de la poser : ils portent des tics calés sur
+           *  l'ancienne. Sans ce recalage, une reprise après coupure décale
+           *  tout l'historique de la durée de la panne. */
+          if (rtcAttente && neuve != rtcUnixRef) recalerTampon(neuve);
+
+          rtcUnixRef   = neuve;
           rtcDrapeaux |= DRAPEAU_HORLOGE_OK;
+          tamponEnregistrerIndex();
           trace("horloge %lu", (unsigned long)rtcUnixRef);
         }
         break;
@@ -1185,6 +1409,24 @@ void setup() {
        étalonnée, la flash a le dernier mot : c'est ce qui fait qu'un
        changement de piles ne lui fait pas oublier sa correction. */
     reglagesCharger();
+
+#if PERSISTER_TAMPON
+    /*  Et les relevés que la coupure aurait emportés.
+     *
+     *  L'horloge, elle, n'est PAS reprise comme valide : la sonde ignore
+     *  combien de temps elle est restée sans courant. Les relevés relus
+     *  gardent leur heure absolue, et la passerelle redatera l'ensemble
+     *  dès son prochain passage. Prétendre savoir l'heure ici daterait
+     *  toutes les mesures suivantes comme si la panne n'avait pas eu
+     *  lieu. */
+    uint16_t repris = tamponRelire();
+    rtcDrapeaux &= ~DRAPEAU_HORLOGE_OK;
+    if (repris)
+      trace("tampon repris de la flash : %u releve(s) sauves de la coupure",
+            (unsigned)repris);
+    else
+      trace("rien a reprendre en flash");
+#endif
   }
 
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
